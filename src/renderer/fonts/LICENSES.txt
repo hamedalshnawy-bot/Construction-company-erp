@@ -1,0 +1,13 @@
+الخطوط المضمّنة محليًا في البرنامج (تعمل دون إنترنت):
+
+- Noto Kufi Arabic Regular/Bold
+- Noto Sans Arabic Regular/Bold
+- Noto Naskh Arabic Regular/Bold
+  Copyright Google LLC. Licensed under the SIL Open Font License,
+  Version 1.1 (OFL-1.1).
+
+- Liberation Sans Regular/Bold
+  Licensed under the SIL Open Font License, Version 1.1 (OFL-1.1).
+
+نص رخصة OFL-1.1 الكامل متاح مع حزم الخطوط الأصلية، والخطوط
+موزعة كما هي دون تعديل.

@@ -1,0 +1,18 @@
+node_modules/
+dist/
+release/
+*.db
+*.db-wal
+*.db-shm
+backups/
+attachments/
+error-log.txt
+*.log
+.env
+.env.*
+!.env.example
+
+# Binary assets are stored in this repo as .b64 text copies and restored
+# automatically by BUILD-EXE.bat / START-PROGRAM.bat / RESTORE-ASSETS.bat
+assets/icon.png
+src/renderer/fonts/*.ttf

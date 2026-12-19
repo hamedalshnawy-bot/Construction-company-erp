@@ -1,0 +1,2426 @@
+'use strict';
+/*
+ * data-transfer.js — استيراد/تصدير Excel وCSV لبرنامج إدارة شركات المقاولات
+ * =========================================================================
+ * وحدة مستقلة تمامًا: بدون مكتبات خارجية وبدون إنترنت.
+ * تعمل في المتصفح (window.DataTransfer) وفي Node (module.exports) بصيغة UMD،
+ * بنفس أسلوب logic.js، ومتوافقة مع متصفح حديث وNode >= 22.
+ *
+ * ما توفره:
+ *  - ZIP: crc32 / zipStore (stored) / unzipStore (متزامن) / unzip (async،
+ *    يفك deflate بـ zlib في Node أو DecompressionStream في المتصفح).
+ *  - XLSX حقيقي (OOXML): makeXlsx للكتابة وparseXlsx (async) للقراءة،
+ *    بما فيه ملفات Excel المضغوطة deflate وsharedStrings والصيغ المخزنة.
+ *  - CSV: makeCsv / parseCsv (فواصل , و; وtab تُكتشف تلقائيًا).
+ *  - قوالب وخطة استيراد جهات (عملاء/موردين/مقاولين/موظفين/عمال) مع
+ *    معاينة صفًا صفًا وكشف تكرار قبل أي حفظ: planPartyImport.
+ *  - مجموعات بيانات تصدير جاهزة من حالة البرنامج: exportDatasets و
+ *    statementDataset (كشف حساب جهة/مشروع/حساب مالي بفلاتر وفترة).
+ *
+ * الوحدة لا تحفظ شيئًا بنفسها ولا تعدّل البيانات الممررة لها؛ الحفظ
+ * مسؤولية المستدعي (الواجهة) بعد مراجعة المعاينة.
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.DataTransfer = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+
+  /* ================= أدوات عامة ================= */
+
+  const textEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+  const textDecoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+
+  function encodeText(s) {
+    const str = String(s == null ? '' : s);
+    if (textEncoder) return textEncoder.encode(str);
+    const out = [];
+    const esc = unescape(encodeURIComponent(str)); // fallback قديم
+    for (let i = 0; i < esc.length; i++) out.push(esc.charCodeAt(i));
+    return new Uint8Array(out);
+  }
+  function decodeText(bytes) {
+    if (textDecoder) return textDecoder.decode(bytes);
+    let s = '';
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return decodeURIComponent(escape(s));
+  }
+  function toBytes(data) {
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    if (typeof data === 'string') return encodeText(data);
+    if (Array.isArray(data)) return new Uint8Array(data);
+    throw new Error('البيانات لازم تكون Uint8Array أو ArrayBuffer أو نص');
+  }
+  const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date);
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  const str = (v) => (v == null ? '' : String(v));
+  const trim = (v) => str(v).trim();
+  const numOr = (v, fallback) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : (fallback || 0);
+  };
+  const money2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+  const dateOnly = (v) => trim(v).slice(0, 10);
+  function byIdMap(list) {
+    const m = new Map();
+    for (const x of arr(list)) if (x && x.id != null) m.set(x.id, x);
+    return m;
+  }
+  function localDateStr(d) {
+    const x = d instanceof Date ? d : (d ? new Date(d) : new Date());
+    if (isNaN(x.getTime())) return '';
+    return x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') +
+      '-' + String(x.getDate()).padStart(2, '0');
+  }
+
+  /* ================= CRC32 ================= */
+
+  const CRC_TABLE = (() => {
+    const table = new Int32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      table[n] = c;
+    }
+    return table;
+  })();
+
+  /** crc32(bytes|Uint8Array|string) -> رقم غير موقّع 32-bit */
+  function crc32(data) {
+    const bytes = toBytes(data);
+    let crc = -1;
+    for (let i = 0; i < bytes.length; i++) {
+      crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ bytes[i]) & 0xFF];
+    }
+    return (crc ^ -1) >>> 0;
+  }
+
+  /* ================= ZIP (stored) ================= */
+
+  function dosDateTime(date) {
+    const d = date instanceof Date && !isNaN(date.getTime()) ? date : new Date(2020, 0, 1, 0, 0, 0);
+    const year = Math.min(2107, Math.max(1980, d.getFullYear()));
+    const dosDate = ((year - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | Math.floor(d.getSeconds() / 2);
+    return { dosDate, dosTime };
+  }
+
+  function cleanZipName(name) {
+    const n = str(name).replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!n || n.split('/').includes('..')) throw new Error('اسم ملف غير صالح داخل ZIP: ' + name);
+    return n;
+  }
+
+  /**
+   * zipStore(files, options?) -> Uint8Array
+   * files: [{ name, data: Uint8Array|string }]
+   * options.date: تاريخ ثابت للملفات (الافتراضي 2020-01-01 لثبات الناتج).
+   * يكتب ZIP بطريقة stored (بدون ضغط) مع UTF-8 flag لأسماء الملفات.
+   */
+  function zipStore(files, options) {
+    const opts = options || {};
+    const { dosDate, dosTime } = dosDateTime(opts.date);
+    const locals = [];
+    const centrals = [];
+    const seen = new Set();
+    let offset = 0;
+
+    for (const file of arr(files)) {
+      const name = cleanZipName(file && file.name);
+      if (seen.has(name)) throw new Error('اسم مكرر داخل ZIP: ' + name);
+      seen.add(name);
+      const data = toBytes(file.data == null ? '' : file.data);
+      const nameBytes = encodeText(name);
+      const crc = crc32(data);
+
+      const local = new DataView(new ArrayBuffer(30));
+      local.setUint32(0, 0x04034b50, true);
+      local.setUint16(4, 20, true);          // version needed
+      local.setUint16(6, 0x0800, true);      // flags: UTF-8
+      local.setUint16(8, 0, true);           // method: stored
+      local.setUint16(10, dosTime, true);
+      local.setUint16(12, dosDate, true);
+      local.setUint32(14, crc, true);
+      local.setUint32(18, data.length, true);
+      local.setUint32(22, data.length, true);
+      local.setUint16(26, nameBytes.length, true);
+      local.setUint16(28, 0, true);          // extra length
+      locals.push(new Uint8Array(local.buffer), nameBytes, data);
+
+      const central = new DataView(new ArrayBuffer(46));
+      central.setUint32(0, 0x02014b50, true);
+      central.setUint16(4, 20, true);         // version made by
+      central.setUint16(6, 20, true);         // version needed
+      central.setUint16(8, 0x0800, true);
+      central.setUint16(10, 0, true);
+      central.setUint16(12, dosTime, true);
+      central.setUint16(14, dosDate, true);
+      central.setUint32(16, crc, true);
+      central.setUint32(20, data.length, true);
+      central.setUint32(24, data.length, true);
+      central.setUint16(28, nameBytes.length, true);
+      // extra/comment/disk/attrs = 0
+      central.setUint32(42, offset, true);
+      centrals.push(new Uint8Array(central.buffer), nameBytes);
+
+      offset += 30 + nameBytes.length + data.length;
+    }
+
+    const cdSize = centrals.reduce((s, c) => s + c.length, 0);
+    const eocd = new DataView(new ArrayBuffer(22));
+    eocd.setUint32(0, 0x06054b50, true);
+    eocd.setUint16(8, seen.size, true);
+    eocd.setUint16(10, seen.size, true);
+    eocd.setUint32(12, cdSize, true);
+    eocd.setUint32(16, offset, true);
+
+    const out = new Uint8Array(offset + cdSize + 22);
+    let pos = 0;
+    for (const part of locals.concat(centrals, [new Uint8Array(eocd.buffer)])) {
+      out.set(part, pos);
+      pos += part.length;
+    }
+    return out;
+  }
+
+  /* قراءة بنية ZIP من الـcentral directory (يدعم تعليق EOCD، ويرفض
+   * Zip64 والتشفير وتعدد الأقراص برسائل واضحة بدل نتائج غلط). */
+  function readZipEntries(input) {
+    const bytes = toBytes(input);
+    if (bytes.length < 22) throw new Error('الملف مش ZIP صالح (قصير جدًا)');
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let eocd = -1;
+    const scanFrom = Math.max(0, bytes.length - 22 - 65535);
+    for (let i = bytes.length - 22; i >= scanFrom; i--) {
+      if (view.getUint32(i, true) === 0x06054b50 &&
+          i + 22 + view.getUint16(i + 20, true) === bytes.length) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error('الملف مش ZIP صالح (مش لاقي نهاية الأرشيف)');
+    const disk = view.getUint16(eocd + 4, true);
+    const cdDisk = view.getUint16(eocd + 6, true);
+    const count = view.getUint16(eocd + 10, true);
+    const cdSize = view.getUint32(eocd + 12, true);
+    const cdOffset = view.getUint32(eocd + 16, true);
+    if (disk !== 0 || cdDisk !== 0) throw new Error('ملفات ZIP متعددة الأقراص مش مدعومة');
+    if (count === 0xFFFF || cdSize === 0xFFFFFFFF || cdOffset === 0xFFFFFFFF) {
+      throw new Error('ملفات Zip64 مش مدعومة — احفظ الملف من Excel بصيغة XLSX عادية');
+    }
+    const entries = [];
+    let p = cdOffset;
+    for (let i = 0; i < count; i++) {
+      if (p + 46 > bytes.length || view.getUint32(p, true) !== 0x02014b50) {
+        throw new Error('بنية ZIP تالفة (central directory)');
+      }
+      const flags = view.getUint16(p + 8, true);
+      const method = view.getUint16(p + 10, true);
+      const crc = view.getUint32(p + 16, true);
+      const compSize = view.getUint32(p + 20, true);
+      const size = view.getUint32(p + 24, true);
+      const nameLen = view.getUint16(p + 28, true);
+      const extraLen = view.getUint16(p + 30, true);
+      const commentLen = view.getUint16(p + 32, true);
+      const localOffset = view.getUint32(p + 42, true);
+      if (compSize === 0xFFFFFFFF || size === 0xFFFFFFFF || localOffset === 0xFFFFFFFF) {
+        throw new Error('ملفات Zip64 مش مدعومة — احفظ الملف من Excel بصيغة XLSX عادية');
+      }
+      if (flags & 0x0001) throw new Error('الملف محمي بكلمة سر — شيل الحماية واحفظه من جديد');
+      const name = decodeText(bytes.subarray(p + 46, p + 46 + nameLen)).replace(/\\/g, '/');
+      // موضع البيانات من الـlocal header (أطوال الاسم/الإضافي قد تختلف)
+      if (localOffset + 30 > bytes.length || view.getUint32(localOffset, true) !== 0x04034b50) {
+        throw new Error('بنية ZIP تالفة (local header): ' + name);
+      }
+      const lNameLen = view.getUint16(localOffset + 26, true);
+      const lExtraLen = view.getUint16(localOffset + 28, true);
+      const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+      if (dataStart + compSize > bytes.length) throw new Error('بنية ZIP تالفة (بيانات ناقصة): ' + name);
+      entries.push({
+        name, method, crc, size,
+        compressed: bytes.subarray(dataStart, dataStart + compSize)
+      });
+      p += 46 + nameLen + extraLen + commentLen;
+    }
+    return entries;
+  }
+
+  function nodeZlib() {
+    try {
+      if (typeof require === 'function') return require('zlib');
+    } catch (e) { /* مش Node */ }
+    return null;
+  }
+
+  function verifyEntry(entry, data) {
+    if (data.length !== entry.size) throw new Error('حجم الملف بعد فك الضغط مش مطابق: ' + entry.name);
+    if (crc32(data) !== entry.crc) throw new Error('الملف تالف (CRC مش مطابق): ' + entry.name);
+    return data;
+  }
+
+  /**
+   * unzipStore(bytes) -> [{ name, data: Uint8Array }]  (متزامن)
+   * يفك stored دائمًا، وdeflate في Node عبر zlib إن توفر.
+   * في متصفح بدون zlib يرمي خطأ واضح لملفات deflate — استخدم unzip/parseXlsx.
+   */
+  function unzipStore(input) {
+    const zlib = nodeZlib();
+    return readZipEntries(input)
+      .filter(e => !e.name.endsWith('/'))
+      .map((entry) => {
+        if (entry.method === 0) return { name: entry.name, data: verifyEntry(entry, new Uint8Array(entry.compressed)) };
+        if (entry.method === 8) {
+          if (!zlib || typeof zlib.inflateRawSync !== 'function') {
+            throw new Error('الملف مضغوط (deflate) وفك الضغط المتزامن مش متاح هنا — استخدم unzip أو parseXlsx');
+          }
+          return { name: entry.name, data: verifyEntry(entry, new Uint8Array(zlib.inflateRawSync(entry.compressed))) };
+        }
+        throw new Error('طريقة ضغط ZIP مش مدعومة (' + entry.method + '): ' + entry.name);
+      });
+  }
+
+  async function inflateRawAsync(compressed) {
+    const zlib = nodeZlib();
+    if (zlib && typeof zlib.inflateRawSync === 'function') {
+      return new Uint8Array(zlib.inflateRawSync(compressed));
+    }
+    if (typeof DecompressionStream !== 'undefined' && typeof Blob !== 'undefined' &&
+        typeof Response !== 'undefined') {
+      const stream = new Blob([compressed]).stream()
+        .pipeThrough(new DecompressionStream('deflate-raw'));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    throw new Error('المتصفح ده مش بيدعم فك ضغط deflate — جرّب متصفح أحدث أو احفظ الملف CSV');
+  }
+
+  /** unzip(bytes) -> Promise<[{ name, data }]> — يدعم stored وdeflate. */
+  async function unzip(input) {
+    const out = [];
+    for (const entry of readZipEntries(input)) {
+      if (entry.name.endsWith('/')) continue;
+      if (entry.method === 0) {
+        out.push({ name: entry.name, data: verifyEntry(entry, new Uint8Array(entry.compressed)) });
+      } else if (entry.method === 8) {
+        out.push({ name: entry.name, data: verifyEntry(entry, await inflateRawAsync(entry.compressed)) });
+      } else {
+        throw new Error('طريقة ضغط ZIP مش مدعومة (' + entry.method + '): ' + entry.name);
+      }
+    }
+    return out;
+  }
+
+  /* ================= XLSX: كتابة ================= */
+
+  const XML_DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+  const NS_MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+
+  function xmlEscape(s) {
+    return str(s)
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+  }
+  function xmlUnescape(s) {
+    return str(s)
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+      .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+      .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+      .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  }
+
+  /** تنظيف اسم شيت Excel: حذف []:*?/\ وقص 31 حرفًا. */
+  function sanitizeSheetName(name, fallback) {
+    let n = str(name).replace(/[\[\]:*?\/\\]/g, ' ').replace(/\s+/g, ' ').trim();
+    n = n.replace(/^'+|'+$/g, '').trim();
+    if (!n) n = fallback || 'Sheet';
+    if (n.length > 31) n = n.slice(0, 31).trim();
+    return n || 'Sheet';
+  }
+  function uniqueSheetNames(sheets) {
+    const used = new Set();
+    return sheets.map((sheet, i) => {
+      let name = sanitizeSheetName(sheet && sheet.name, 'Sheet' + (i + 1));
+      if (used.has(name.toLowerCase())) {
+        let k = 2;
+        let candidate;
+        do {
+          const suffix = ' (' + k + ')';
+          candidate = name.slice(0, 31 - suffix.length).trim() + suffix;
+          k++;
+        } while (used.has(candidate.toLowerCase()));
+        name = candidate;
+      }
+      used.add(name.toLowerCase());
+      return name;
+    });
+  }
+
+  function colLetters(colIndex) { // 0-based
+    let n = colIndex + 1;
+    let s = '';
+    while (n > 0) {
+      const r = (n - 1) % 26;
+      s = String.fromCharCode(65 + r) + s;
+      n = Math.floor((n - 1) / 26);
+    }
+    return s;
+  }
+  function colIndexFromLetters(letters) {
+    let n = 0;
+    for (const ch of str(letters).toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64);
+    return n - 1;
+  }
+
+  /* حماية حقن الصيغ: نص يبدأ بـ = + - @ (بعد مسافات) يسبقه ' فيبقى نصًا.
+   * الأرقام الحقيقية (ومنها السالبة) لا تتأثر لأنها خلايا رقمية. */
+  function guardFormulaText(s) {
+    return /^[\s\t]*[=+\-@]/.test(s) ? "'" + s : s;
+  }
+
+  /* تاريخ Excel التسلسلي من مكونات التاريخ المحلية (بدون إزاحة منطقة زمنية) */
+  function dateToExcelSerial(d) {
+    const utc = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(),
+      d.getHours(), d.getMinutes(), d.getSeconds());
+    return (utc - Date.UTC(1899, 11, 30)) / 86400000;
+  }
+  function excelSerialToIso(serial) {
+    const ms = Date.UTC(1899, 11, 30) + Math.round(serial * 86400000);
+    const d = new Date(ms);
+    const date = d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') +
+      '-' + String(d.getUTCDate()).padStart(2, '0');
+    const frac = Math.abs(serial - Math.round(serial));
+    if (frac < 1e-9) return date;
+    return date + 'T' + String(d.getUTCHours()).padStart(2, '0') + ':' +
+      String(d.getUTCMinutes()).padStart(2, '0') + ':' +
+      String(d.getUTCSeconds()).padStart(2, '0');
+  }
+
+  // فهارس أنماط styles.xml أدناه
+  const XF = { DEFAULT: 0, HEADER: 1, INT: 2, DECIMAL: 3, DATE: 4, BOLD: 5, BOLD_DECIMAL: 6, BOLD_INT: 7 };
+
+  function stylesXml() {
+    return XML_DECL +
+      '<styleSheet xmlns="' + NS_MAIN + '">' +
+      '<numFmts count="3">' +
+      '<numFmt numFmtId="164" formatCode="#,##0"/>' +
+      '<numFmt numFmtId="165" formatCode="#,##0.00"/>' +
+      '<numFmt numFmtId="166" formatCode="yyyy-mm-dd"/>' +
+      '</numFmts>' +
+      '<fonts count="3">' +
+      '<font><sz val="11"/><name val="Calibri"/></font>' +
+      '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>' +
+      '<font><b/><sz val="11"/><name val="Calibri"/></font>' +
+      '</fonts>' +
+      '<fills count="3">' +
+      '<fill><patternFill patternType="none"/></fill>' +
+      '<fill><patternFill patternType="gray125"/></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FF1F3864"/><bgColor rgb="FF1F3864"/></patternFill></fill>' +
+      '</fills>' +
+      '<borders count="2">' +
+      '<border><left/><right/><top/><bottom/><diagonal/></border>' +
+      '<border><left style="thin"><color rgb="FFB4C6E7"/></left>' +
+      '<right style="thin"><color rgb="FFB4C6E7"/></right>' +
+      '<top style="thin"><color rgb="FFB4C6E7"/></top>' +
+      '<bottom style="thin"><color rgb="FFB4C6E7"/></bottom><diagonal/></border>' +
+      '</borders>' +
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+      '<cellXfs count="8">' +
+      '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" applyBorder="1"/>' +
+      '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">' +
+      '<alignment horizontal="center" vertical="center" wrapText="1"/></xf>' +
+      '<xf numFmtId="164" fontId="0" fillId="0" borderId="1" applyNumberFormat="1" applyBorder="1"/>' +
+      '<xf numFmtId="165" fontId="0" fillId="0" borderId="1" applyNumberFormat="1" applyBorder="1"/>' +
+      '<xf numFmtId="166" fontId="0" fillId="0" borderId="1" applyNumberFormat="1" applyBorder="1"/>' +
+      '<xf numFmtId="0" fontId="2" fillId="0" borderId="1" applyFont="1" applyBorder="1"/>' +
+      '<xf numFmtId="165" fontId="2" fillId="0" borderId="1" applyNumberFormat="1" applyFont="1" applyBorder="1"/>' +
+      '<xf numFmtId="164" fontId="2" fillId="0" borderId="1" applyNumberFormat="1" applyFont="1" applyBorder="1"/>' +
+      '</cellXfs>' +
+      '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+      '</styleSheet>';
+  }
+
+  /* خلية قد تكون قيمة بسيطة أو غلاف { value, format?, style? }
+   * format: 'int' | 'money'/'decimal' | 'date' | 'text'
+   * style: 'header' | 'bold' | 'total' */
+  function unwrapCell(cell) {
+    if (isObj(cell) && ('value' in cell || 'v' in cell) &&
+        ('format' in cell || 'style' in cell || 'type' in cell || 'value' in cell)) {
+      return {
+        value: 'value' in cell ? cell.value : cell.v,
+        format: cell.format || cell.type || '',
+        style: cell.style || ''
+      };
+    }
+    return { value: cell, format: '', style: '' };
+  }
+
+  function cellXml(cell, ref, isHeader) {
+    const { value, format, style } = unwrapCell(cell);
+    let xf = XF.DEFAULT;
+    if (isHeader || style === 'header') xf = XF.HEADER;
+    else if (style === 'bold' || style === 'total') xf = XF.BOLD;
+
+    if (value == null || value === '') {
+      return xf !== XF.DEFAULT ? '<c r="' + ref + '" s="' + xf + '"/>' : '';
+    }
+    if (value instanceof Date) {
+      if (isNaN(value.getTime())) return '';
+      return '<c r="' + ref + '" s="' + XF.DATE + '"><v>' + dateToExcelSerial(value) + '</v></c>';
+    }
+    if (typeof value === 'boolean') {
+      return '<c r="' + ref + '" s="' + xf + '" t="b"><v>' + (value ? 1 : 0) + '</v></c>';
+    }
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) return '';
+      if (!isHeader && style !== 'header') {
+        if (format === 'int') xf = (style === 'bold' || style === 'total') ? XF.BOLD_INT : XF.INT;
+        else if (format === 'money' || format === 'decimal') xf = (style === 'bold' || style === 'total') ? XF.BOLD_DECIMAL : XF.DECIMAL;
+        else if (format === 'date') xf = XF.DATE;
+        else if (style === 'bold' || style === 'total') xf = Number.isInteger(value) ? XF.BOLD_INT : XF.BOLD_DECIMAL;
+        else xf = Number.isInteger(value) ? XF.INT : XF.DECIMAL;
+      }
+      return '<c r="' + ref + '" s="' + xf + '"><v>' + value + '</v></c>';
+    }
+    const text = guardFormulaText(str(value));
+    const preserve = /^\s|\s$/.test(text) ? ' xml:space="preserve"' : '';
+    return '<c r="' + ref + '" s="' + xf + '" t="inlineStr"><is><t' + preserve + '>' +
+      xmlEscape(text) + '</t></is></c>';
+  }
+
+  function estimateWidths(rows, maxCols, given) {
+    const widths = [];
+    for (let c = 0; c < maxCols; c++) {
+      if (given && Number(given[c]) > 0) {
+        widths.push(Math.min(80, Math.max(2, Number(given[c]))));
+        continue;
+      }
+      let max = 10;
+      const scan = Math.min(rows.length, 300);
+      for (let r = 0; r < scan; r++) {
+        const { value } = unwrapCell(arr(rows[r])[c]);
+        if (value == null) continue;
+        const len = value instanceof Date ? 12 : str(value).length;
+        if (len > max) max = len;
+      }
+      widths.push(Math.min(44, Math.max(11, max + 2)));
+    }
+    return widths;
+  }
+
+  function sheetXml(sheet) {
+    const rows = arr(sheet.rows).map(r => arr(r));
+    const maxCols = rows.reduce((m, r) => Math.max(m, r.length), 0);
+    const rtl = sheet.rtl !== false; // العربي افتراضيًا
+    const freeze = sheet.freezeTopRow !== false && rows.length > 1;
+    const autoFilter = sheet.autoFilter !== false && rows.length > 0 && maxCols > 0;
+    const headerRow = sheet.headerRow !== false;
+
+    let xml = XML_DECL + '<worksheet xmlns="' + NS_MAIN + '" xmlns:r="' + NS_R + '">';
+    if (maxCols > 0 && rows.length > 0) {
+      xml += '<dimension ref="A1:' + colLetters(maxCols - 1) + rows.length + '"/>';
+    }
+    xml += '<sheetViews><sheetView workbookViewId="0"' + (rtl ? ' rightToLeft="1"' : '') + '>';
+    if (freeze) {
+      xml += '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>' +
+        '<selection pane="bottomLeft" activeCell="A2" sqref="A2"/>';
+    }
+    xml += '</sheetView></sheetViews>';
+    xml += '<sheetFormatPr defaultRowHeight="15"/>';
+    if (maxCols > 0) {
+      const widths = estimateWidths(rows, maxCols, sheet.widths);
+      xml += '<cols>' + widths.map((w, i) =>
+        '<col min="' + (i + 1) + '" max="' + (i + 1) + '" width="' + w + '" customWidth="1"/>'
+      ).join('') + '</cols>';
+    }
+    xml += '<sheetData>';
+    rows.forEach((row, r) => {
+      const ht = r === 0 && headerRow ? ' ht="22" customHeight="1"' : '';
+      let cells = '';
+      for (let c = 0; c < row.length; c++) {
+        cells += cellXml(row[c], colLetters(c) + (r + 1), r === 0 && headerRow);
+      }
+      xml += '<row r="' + (r + 1) + '"' + ht + '>' + cells + '</row>';
+    });
+    xml += '</sheetData>';
+    if (autoFilter) {
+      xml += '<autoFilter ref="A1:' + colLetters(maxCols - 1) + rows.length + '"/>';
+    }
+    xml += '</worksheet>';
+    return xml;
+  }
+
+  /**
+   * makeXlsx(sheets, options?) -> Uint8Array (XLSX/OOXML حقيقي)
+   * sheets: [{ name, rows: [[cell,...]], widths?, rtl? (افتراضي true),
+   *            freezeTopRow?, autoFilter?, headerRow? }]
+   * الخلية: رقم (يبقى رقميًا) | نص (inlineStr مع حماية صيغ) | Date |
+   * boolean | null | { value, format, style }.
+   * الصف الأول عنوان: bold بخلفية كحلية، تجميد، وفلتر تلقائي.
+   * options: { creator?, title?, date? } لبيانات المستند وتاريخ ZIP.
+   */
+  function makeXlsx(sheets, options) {
+    const opts = options || {};
+    const list = arr(sheets).length ? arr(sheets) : [{ name: 'Sheet1', rows: [] }];
+    const names = uniqueSheetNames(list);
+    const nowIso = new Date().toISOString();
+
+    const contentTypes = XML_DECL +
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+      '<Default Extension="xml" ContentType="application/xml"/>' +
+      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+      '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+      list.map((_, i) => '<Override PartName="/xl/worksheets/sheet' + (i + 1) +
+        '.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>').join('') +
+      '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>' +
+      '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>' +
+      '</Types>';
+
+    const rootRels = XML_DECL +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId1" Type="' + NS_R + '/officeDocument" Target="xl/workbook.xml"/>' +
+      '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>' +
+      '<Relationship Id="rId3" Type="' + NS_R + '/extended-properties" Target="docProps/app.xml"/>' +
+      '</Relationships>';
+
+    const workbook = XML_DECL +
+      '<workbook xmlns="' + NS_MAIN + '" xmlns:r="' + NS_R + '">' +
+      '<workbookPr/><bookViews><workbookView xWindow="0" yWindow="0" windowWidth="16000" windowHeight="9000"/></bookViews>' +
+      '<sheets>' + names.map((name, i) =>
+        '<sheet name="' + xmlEscape(name) + '" sheetId="' + (i + 1) + '" r:id="rId' + (i + 1) + '"/>'
+      ).join('') + '</sheets></workbook>';
+
+    const workbookRels = XML_DECL +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      list.map((_, i) => '<Relationship Id="rId' + (i + 1) + '" Type="' + NS_R +
+        '/worksheet" Target="worksheets/sheet' + (i + 1) + '.xml"/>').join('') +
+      '<Relationship Id="rId' + (list.length + 1) + '" Type="' + NS_R + '/styles" Target="styles.xml"/>' +
+      '</Relationships>';
+
+    const core = XML_DECL +
+      '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" ' +
+      'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" ' +
+      'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">' +
+      '<dc:title>' + xmlEscape(opts.title || 'تصدير برنامج المقاولات') + '</dc:title>' +
+      '<dc:creator>' + xmlEscape(opts.creator || 'Construction ERP') + '</dc:creator>' +
+      '<dcterms:created xsi:type="dcterms:W3CDTF">' + nowIso + '</dcterms:created>' +
+      '<dcterms:modified xsi:type="dcterms:W3CDTF">' + nowIso + '</dcterms:modified>' +
+      '</cp:coreProperties>';
+
+    const app = XML_DECL +
+      '<Properties xmlns="' + NS_R.replace('/relationships', '') +
+      '/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">' +
+      '<Application>Construction ERP</Application></Properties>';
+
+    const files = [
+      { name: '[Content_Types].xml', data: contentTypes },
+      { name: '_rels/.rels', data: rootRels },
+      { name: 'docProps/core.xml', data: core },
+      { name: 'docProps/app.xml', data: app },
+      { name: 'xl/workbook.xml', data: workbook },
+      { name: 'xl/_rels/workbook.xml.rels', data: workbookRels },
+      { name: 'xl/styles.xml', data: stylesXml() }
+    ];
+    list.forEach((sheet, i) => {
+      files.push({ name: 'xl/worksheets/sheet' + (i + 1) + '.xml', data: sheetXml(sheet || {}) });
+    });
+    return zipStore(files, { date: opts.date });
+  }
+
+  /* ================= XLSX: قراءة ================= */
+
+  function xmlAttrs(tagAttrs) {
+    const attrs = {};
+    const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+    let m;
+    while ((m = re.exec(tagAttrs))) attrs[m[1]] = xmlUnescape(m[2] != null ? m[2] : m[3]);
+    return attrs;
+  }
+  function allTextNodes(xml) {
+    // كل <t>...</t> بالترتيب (نصوص غنية rich text في sharedStrings/inlineStr)
+    const parts = [];
+    const re = /<t(?:\s[^>]*)?>([\s\S]*?)<\/t>|<t(?:\s[^>]*)?\/>/g;
+    let m;
+    while ((m = re.exec(xml))) parts.push(xmlUnescape(m[1] || ''));
+    return parts.join('');
+  }
+
+  const BUILTIN_DATE_FORMATS = new Set(
+    [14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+     45, 46, 47, 50, 57]);
+  function isDateFormatCode(code) {
+    if (!code) return false;
+    const cleaned = str(code).replace(/"[^"]*"/g, '').replace(/\[[^\]]*\]/g, '')
+      .replace(/\\(.)/g, '$1').toLowerCase();
+    const hasY = /y{2,4}/.test(cleaned);
+    const hasD = /d{1,4}/.test(cleaned);
+    const hasM = /m{1,5}/.test(cleaned);
+    const hasH = /h{1,2}/.test(cleaned);
+    return (hasY && (hasM || hasD)) || (hasD && hasM) || (hasH && hasM);
+  }
+  /* مجموعة فهارس cellXfs التي تنسيقها تاريخ — لتحويل الرقم التسلسلي لنص ISO */
+  function dateStyleIndexes(stylesXmlText) {
+    const dateXfs = new Set();
+    if (!stylesXmlText) return dateXfs;
+    const custom = {};
+    let m;
+    const numFmtRe = /<numFmt\b([^>]*?)\/>/g;
+    while ((m = numFmtRe.exec(stylesXmlText))) {
+      const a = xmlAttrs(m[1]);
+      if (a.numFmtId != null) custom[a.numFmtId] = a.formatCode || '';
+    }
+    const xfsMatch = stylesXmlText.match(/<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/);
+    if (!xfsMatch) return dateXfs;
+    const xfRe = /<xf\b([^>]*?)(?:\/>|>[\s\S]*?<\/xf>)/g;
+    let idx = 0;
+    while ((m = xfRe.exec(xfsMatch[1]))) {
+      const a = xmlAttrs(m[1]);
+      const fmtId = parseInt(a.numFmtId, 10);
+      if (BUILTIN_DATE_FORMATS.has(fmtId) || isDateFormatCode(custom[fmtId])) dateXfs.add(idx);
+      idx++;
+    }
+    return dateXfs;
+  }
+
+  function parseSheetXml(xml, sharedStrings, dateXfs) {
+    const rowsByNumber = new Map();
+    let maxRow = 0;
+    let nextRowNumber = 1;
+    const rowRe = /<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/g;
+    let rm;
+    while ((rm = rowRe.exec(xml))) {
+      const rowAttrs = xmlAttrs(rm[1]);
+      const rowNumber = parseInt(rowAttrs.r, 10) || nextRowNumber;
+      nextRowNumber = rowNumber + 1;
+      const cells = [];
+      let nextCol = 0;
+      const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
+      let cm;
+      while ((cm = cellRe.exec(rm[2] || ''))) {
+        const a = xmlAttrs(cm[1]);
+        const inner = cm[2] || '';
+        const refMatch = str(a.r).match(/^([A-Za-z]+)(\d+)$/);
+        const col = refMatch ? colIndexFromLetters(refMatch[1]) : nextCol;
+        nextCol = col + 1;
+        let value = null;
+        const vMatch = inner.match(/<v>([\s\S]*?)<\/v>/);
+        const vText = vMatch ? xmlUnescape(vMatch[1]) : null;
+        const t = a.t || 'n';
+        if (t === 'inlineStr') {
+          value = allTextNodes(inner);
+        } else if (t === 's') {
+          const idx = parseInt(vText, 10);
+          value = Number.isInteger(idx) && sharedStrings[idx] != null ? sharedStrings[idx] : '';
+        } else if (t === 'str') {
+          value = vText == null ? '' : vText; // قيمة صيغة نصية مخزنة
+        } else if (t === 'b') {
+          value = vText === '1' || /^true$/i.test(trim(vText));
+        } else if (t === 'e') {
+          value = vText == null ? null : vText; // خطأ Excel مثل #DIV/0! كنص
+        } else if (vText != null && trim(vText) !== '') {
+          const n = Number(vText);
+          value = Number.isFinite(n) ? n : vText;
+          // خلية رقمية بتنسيق تاريخ -> نص ISO (الصيغة لا تُنفذ، قيمتها المخزنة فقط)
+          const styleIdx = parseInt(a.s, 10);
+          if (typeof value === 'number' && Number.isInteger(styleIdx) && dateXfs.has(styleIdx)) {
+            value = excelSerialToIso(value);
+          }
+        }
+        // صيغة بدون قيمة مخزنة (<f> فقط) تبقى null — لا ننفذ صيغًا أبدًا
+        while (cells.length < col) cells.push(null);
+        cells[col] = value;
+      }
+      rowsByNumber.set(rowNumber, cells);
+      if (rowNumber > maxRow) maxRow = rowNumber;
+    }
+    const rows = [];
+    for (let r = 1; r <= maxRow; r++) rows.push(rowsByNumber.get(r) || []);
+    while (rows.length && rows[rows.length - 1].every(v => v == null || v === '')) rows.pop();
+    return rows;
+  }
+
+  function normalizeZipPath(path) {
+    const parts = [];
+    for (const part of str(path).replace(/\\/g, '/').split('/')) {
+      if (!part || part === '.') continue;
+      if (part === '..') parts.pop();
+      else parts.push(part);
+    }
+    return parts.join('/');
+  }
+
+  /**
+   * parseXlsx(bytes) -> Promise<[{ name, rows }]>
+   * كل الشيتات بترتيب المصنف. القيم: رقم | نص | boolean | null (فارغ).
+   * يدعم inlineStr وsharedStrings والقيمة المخزنة للصيغ (بدون تنفيذها)
+   * والخلايا الفارغة/المتناثرة ومراجع الأعمدة، وخلايا التاريخ ترجع
+   * نص ISO (YYYY-MM-DD). الصفوف الفارغة في المنتصف تبقى [] حفاظًا على
+   * أرقام الصفوف الأصلية. يدعم stored وdeflate (ملفات Excel الحقيقية).
+   */
+  async function parseXlsx(input) {
+    const files = await unzip(input);
+    const byName = new Map(files.map(f => [normalizeZipPath(f.name), f]));
+    const textOf = (path) => {
+      const f = byName.get(normalizeZipPath(path));
+      return f ? decodeText(f.data) : null;
+    };
+    const workbookXml = textOf('xl/workbook.xml');
+    if (!workbookXml) throw new Error('الملف مش XLSX صالح (مش لاقي xl/workbook.xml)');
+
+    let sharedStrings = [];
+    const ssXml = textOf('xl/sharedStrings.xml');
+    if (ssXml) {
+      const siRe = /<si>([\s\S]*?)<\/si>|<si\/>/g;
+      let m;
+      while ((m = siRe.exec(ssXml))) sharedStrings.push(allTextNodes(m[1] || ''));
+    }
+    const dateXfs = dateStyleIndexes(textOf('xl/styles.xml'));
+
+    const relTargets = {};
+    const relsXml = textOf('xl/_rels/workbook.xml.rels');
+    if (relsXml) {
+      const relRe = /<Relationship\b([^>]*?)\/>/g;
+      let m;
+      while ((m = relRe.exec(relsXml))) {
+        const a = xmlAttrs(m[1]);
+        if (a.Id && a.Target) relTargets[a.Id] = a.Target;
+      }
+    }
+
+    const sheetDefs = [];
+    const sheetRe = /<sheet\b([^>]*?)\/>/g;
+    let sm;
+    while ((sm = sheetRe.exec(workbookXml))) {
+      const a = xmlAttrs(sm[1]);
+      const rid = a['r:id'] || a['r:Id'] || '';
+      let target = relTargets[rid] || '';
+      if (target.startsWith('/')) target = target.slice(1);
+      else if (target) target = 'xl/' + target;
+      sheetDefs.push({ name: a.name || ('Sheet' + (sheetDefs.length + 1)), path: normalizeZipPath(target) });
+    }
+    if (!sheetDefs.length) {
+      // بديل: أي ملفات شيتات موجودة فعليًا
+      [...byName.keys()].filter(p => /^xl\/worksheets\/[^/]+\.xml$/.test(p)).sort()
+        .forEach((p, i) => sheetDefs.push({ name: 'Sheet' + (i + 1), path: p }));
+    }
+    if (!sheetDefs.length) throw new Error('الملف مش XLSX صالح (مفيش شيتات)');
+
+    return sheetDefs.map((def) => {
+      const xml = textOf(def.path);
+      if (xml == null) throw new Error('شيت «' + def.name + '» مش موجود داخل الملف');
+      return { name: def.name, rows: parseSheetXml(xml, sharedStrings, dateXfs) };
+    });
+  }
+
+  /* ================= CSV ================= */
+
+  /**
+   * makeCsv(rows, options?) -> نص CSV
+   * options: { delimiter=',' , bom=false, eol='\r\n', guardFormulas=true }
+   * بدون BOM افتراضيًا (داخليًا أنضف)؛ مرّر bom:true لملف يفتحه Excel
+   * بالعربي صح. النصوص التي تبدأ = + - @ تُحمى بـ' ضد حقن الصيغ.
+   */
+  function makeCsv(rows, options) {
+    const opts = options || {};
+    const delimiter = opts.delimiter || ',';
+    const eol = opts.eol || '\r\n';
+    const guard = opts.guardFormulas !== false;
+    const lines = arr(rows).map((row) => arr(row).map((cell) => {
+      const { value } = unwrapCell(cell);
+      let text;
+      if (value == null) text = '';
+      else if (value instanceof Date) text = isNaN(value.getTime()) ? '' : localDateStr(value);
+      else if (typeof value === 'boolean') text = value ? 'true' : 'false';
+      else if (typeof value === 'number') text = Number.isFinite(value) ? String(value) : '';
+      else text = guard ? guardFormulaText(str(value)) : str(value);
+      const needsQuote = text.includes(delimiter) || text.includes('"') ||
+        text.includes('\n') || text.includes('\r') || /^\s|\s$/.test(text);
+      return needsQuote ? '"' + text.replace(/"/g, '""') + '"' : text;
+    }).join(delimiter));
+    return (opts.bom ? '\uFEFF' : '') + lines.join(eol) + (lines.length ? eol : '');
+  }
+
+  function detectCsvDelimiter(text) {
+    const firstLine = str(text).split(/\r\n|\r|\n/).find(l => l.trim() !== '') || '';
+    let best = ',';
+    let bestCount = -1;
+    for (const d of [',', ';', '\t']) {
+      let count = 0;
+      let inQuotes = false;
+      for (let i = 0; i < firstLine.length; i++) {
+        const ch = firstLine[i];
+        if (ch === '"') {
+          if (inQuotes && firstLine[i + 1] === '"') i++;
+          else inQuotes = !inQuotes;
+        } else if (ch === d && !inQuotes) count++;
+      }
+      if (count > bestCount) { bestCount = count; best = d; }
+    }
+    return best;
+  }
+
+  /**
+   * parseCsv(text, options?) -> [[string,...]]
+   * يدعم BOM والاقتباس ("" للهروب) وأسطر CRLF/LF/CR وأسطر داخل الاقتباس،
+   * ويكتشف الفاصل , أو ; أو tab من أول سطر (options.delimiter لتثبيته).
+   * كل القيم نصوص — التحويل الرقمي مسؤولية المستدعي/خطة الاستيراد.
+   */
+  function parseCsv(text, options) {
+    const opts = options || {};
+    let s = str(text);
+    if (s.charCodeAt(0) === 0xFEFF) s = s.slice(1);
+    const delimiter = opts.delimiter || detectCsvDelimiter(s);
+    const rows = [];
+    let row = [];
+    let field = '';
+    let inQuotes = false;
+    let fieldQuoted = false;
+    let i = 0;
+    const endField = () => { row.push(field); field = ''; fieldQuoted = false; };
+    const endRow = () => { endField(); rows.push(row); row = []; };
+    while (i < s.length) {
+      const ch = s[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (s[i + 1] === '"') { field += '"'; i += 2; }
+          else { inQuotes = false; i++; }
+        } else { field += ch; i++; }
+        continue;
+      }
+      if (ch === '"' && field === '' && !fieldQuoted) { inQuotes = true; fieldQuoted = true; i++; }
+      else if (ch === delimiter) { endField(); i++; }
+      else if (ch === '\r') { endRow(); i += s[i + 1] === '\n' ? 2 : 1; }
+      else if (ch === '\n') { endRow(); i++; }
+      else { field += ch; i++; }
+    }
+    if (inQuotes) throw new Error('ملف CSV تالف: علامة اقتباس مش مقفولة');
+    if (field !== '' || row.length || fieldQuoted) endRow();
+    // سطر أخير فارغ من نهاية الملف لا يتحول لصف بيانات
+    while (rows.length && rows[rows.length - 1].length === 1 && rows[rows.length - 1][0] === '') rows.pop();
+    return rows;
+  }
+
+  /* ================= تطبيع عربي/إنجليزي وأرقام ================= */
+
+  const ARABIC_DIGITS = '٠١٢٣٤٥٦٧٨٩';
+  const EASTERN_DIGITS = '۰۱۲۳۴۵۶۷۸۹';
+  function latinDigits(s) {
+    return str(s)
+      .replace(/[٠-٩]/g, d => String(ARABIC_DIGITS.indexOf(d)))
+      .replace(/[۰-۹]/g, d => String(EASTERN_DIGITS.indexOf(d)));
+  }
+
+  /**
+   * normalizeHeader(s): توحيد للمطابقة — همزات (إأآ->ا، ؤ->و، ئ->ي)،
+   * ة->ه، ى->ي، حذف تشكيل وتطويل، أرقام عربية للاتينية، إنجليزي lower،
+   * والرموز/المسافات المتعددة تتوحد لمسافة واحدة.
+   */
+  function normalizeHeader(s) {
+    return latinDigits(s).toLowerCase()
+      .replace(/[\u064B-\u0652\u0670\u0640]/g, '')       // تشكيل + تطويل
+      .replace(/[إأآٱ]/g, 'ا')
+      .replace(/ؤ/g, 'و').replace(/ئ/g, 'ي')
+      .replace(/ة/g, 'ه').replace(/ى/g, 'ي')
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .replace(/\s+/g, ' ').trim();
+  }
+  const normalizeName = normalizeHeader;
+
+  /** normalizePhone(s): صيغة موحدة للمطابقة (+20/0020 -> 0...). */
+  function normalizePhone(s) {
+    let p = latinDigits(s).replace(/[\s\-().]/g, '');
+    if (!p) return '';
+    if (p.startsWith('+')) p = '+' + p.slice(1).replace(/\D/g, '');
+    else p = p.replace(/\D/g, '');
+    if (p.startsWith('0020')) p = '0' + p.slice(4);
+    else if (p.startsWith('+20')) p = '0' + p.slice(3);
+    else if (/^20\d{10}$/.test(p)) p = '0' + p.slice(2);
+    else if (/^1[0125]\d{8}$/.test(p)) p = '0' + p; // موبايل مصري بدون صفر
+    return p;
+  }
+
+  /**
+   * parseNumber(value) -> number|null
+   * يقبل أرقامًا عربية، فواصل آلاف (, أو ٬ أو مسافات)، فاصلة عشرية
+   * (. أو ٫ أو ,)، عملة (جنيه/EGP/ج.م/$...)، %، وسالب بين قوسين.
+   * «14%» ترجع 14 كما هي مكتوبة (بدون قسمة على 100).
+   */
+  function parseNumber(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value === 'boolean' || value == null) return null;
+    let s = latinDigits(value).trim();
+    if (!s) return null;
+    let negative = false;
+    if (/^\(.*\)$/.test(s)) { negative = true; s = s.slice(1, -1).trim(); }
+    s = s.replace(/جنيه|ج\.?\s?م\.?|EGP|LE|USD|EUR|SAR|AED|دولار|ريال|درهم|يورو|[$€£¥]/gi, '')
+      .replace(/[%٪]/g, '')
+      .replace(/[\s\u00A0\u202F']/g, '')
+      .replace(/٬/g, ',').replace(/٫/g, '.')
+      .replace(/−/g, '-');
+    if (/^[+-]/.test(s)) { if (s[0] === '-') negative = true; s = s.slice(1); }
+    if (!s || !/^[\d.,]+$/.test(s)) return null;
+    const hasDot = s.includes('.');
+    const hasComma = s.includes(',');
+    if (hasDot && hasComma) {
+      // آخر فاصل هو العشري والباقي آلاف: 1,234.56 أو 1.234,56
+      if (s.lastIndexOf(',') > s.lastIndexOf('.')) s = s.replace(/\./g, '').replace(',', '.');
+      else s = s.replace(/,/g, '');
+    } else if (hasComma) {
+      // 1,234 / 12,345,678 آلاف — غير كده فاصلة عشرية: 12,5
+      s = /^\d{1,3}(,\d{3})+$/.test(s) ? s.replace(/,/g, '') : s.replace(',', '.');
+    } else if (hasDot && (s.match(/\./g) || []).length > 1) {
+      s = s.replace(/\./g, ''); // 1.234.567 آلاف
+    }
+    if (!/^\d+(\.\d+)?$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isFinite(n) ? (negative ? -n : n) : null;
+  }
+
+  /** parseBoolean(value) -> true|false|null (نعم/لا، مؤرشف/نشط، 1/0...) */
+  function parseBoolean(value) {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'number') return value === 1 ? true : value === 0 ? false : null;
+    const s = normalizeHeader(value);
+    if (!s) return null;
+    // القيم هنا بعد normalizeHeader (ؤ->و، ة->ه...) فـ«مؤرشف» تصبح «مورشف»
+    if (['نعم', 'ايوه', 'اه', 'yes', 'true', '1', 'x', 'مورشف', 'ارشيف',
+      'archived', 'archive', 'غير نشط', 'موقوف'].includes(s)) return true;
+    if (['لا', 'no', 'false', '0', 'نشط', 'active', 'شغال'].includes(s)) return false;
+    return null;
+  }
+
+  /* ================= مخططات استيراد الجهات ================= */
+
+  const FIELD_DEFS = {
+    code: {
+      key: 'code', label: 'الكود', labelEn: 'Code', type: 'text',
+      aliases: ['كود', 'كود الجهة', 'code', 'id code']
+    },
+    name: {
+      key: 'name', label: 'الاسم', labelEn: 'Name', type: 'text', required: true,
+      aliases: ['الاسم', 'الاسم بالكامل', 'اسم الجهة', 'الجهة', 'الشركة',
+        'name', 'full name', 'party']
+    },
+    phone: {
+      key: 'phone', label: 'رقم الموبايل', labelEn: 'Phone', type: 'phone',
+      aliases: ['الموبايل', 'رقم الموبايل', 'رقم التليفون', 'التليفون', 'الهاتف',
+        'رقم الهاتف', 'الجوال', 'رقم الجوال', 'واتساب', 'رقم الواتساب',
+        'phone', 'mobile', 'telephone', 'tel', 'whatsapp']
+    },
+    taxNo: {
+      key: 'taxNo', label: 'الرقم الضريبي', labelEn: 'Tax No', type: 'text',
+      aliases: ['البطاقة الضريبية', 'رقم البطاقة الضريبية', 'السجل الضريبي', 'tax number',
+        'tax no', 'vat number', 'vat']
+    },
+    activity: {
+      key: 'activity', label: 'النشاط', labelEn: 'Activity', type: 'text',
+      aliases: ['مجال العمل', 'طبيعة العمل', 'التخصص', 'activity', 'business', 'trade']
+    },
+    jobTitle: {
+      key: 'jobTitle', label: 'الوظيفة / المسمى', labelEn: 'Job Title', type: 'text',
+      aliases: ['الوظيفة', 'المسمى الوظيفي', 'المسمى', 'المهنة', 'job', 'job title', 'title', 'position']
+    },
+    dailyWage: {
+      key: 'dailyWage', label: 'اليومية (جنيه)', labelEn: 'Daily Wage', type: 'number',
+      aliases: ['اليومية', 'الأجر اليومي', 'اجرة اليوم', 'أجرة اليوم', 'يومية العامل',
+        'daily wage', 'wage', 'day rate']
+    },
+    openingBalance: {
+      key: 'openingBalance', label: 'رصيد أول المدة (جنيه)', labelEn: 'Opening Balance', type: 'number',
+      aliases: ['رصيد أول المدة', 'الرصيد الافتتاحي', 'رصيد افتتاحي', 'أول المدة',
+        'سلف قديمة', 'عليه سلف قديمة', 'الرصيد', 'opening balance', 'opening', 'balance']
+    },
+    creditDays: {
+      key: 'creditDays', label: 'مهلة السداد (يوم)', labelEn: 'Credit Days', type: 'number',
+      aliases: ['مهلة السداد', 'أيام الائتمان', 'مدة الائتمان', 'مهلة الدفع',
+        'credit days', 'payment terms days', 'terms']
+    },
+    projectCode: {
+      key: 'projectCode', label: 'كود المشروع', labelEn: 'Project Code', type: 'text',
+      aliases: ['كود المشروع المرتبط', 'project code']
+    },
+    projectName: {
+      key: 'projectName', label: 'اسم المشروع', labelEn: 'Project Name', type: 'text',
+      aliases: ['المشروع', 'المشروع المرتبط', 'project', 'project name', 'site']
+    },
+    notes: {
+      key: 'notes', label: 'ملاحظات', labelEn: 'Notes', type: 'text',
+      aliases: ['ملحوظات', 'بيان', 'وصف', 'notes', 'note', 'remarks', 'comment']
+    },
+    archived: {
+      key: 'archived', label: 'مؤرشف؟', labelEn: 'Archived', type: 'boolean',
+      aliases: ['مؤرشف', 'الأرشفة', 'الحالة', 'archived', 'archive', 'status', 'active']
+    }
+  };
+
+  const PARTY_KIND_INFO = {
+    client: { label: 'العملاء', singular: 'عميل', labelEn: 'Clients', codePrefix: 'CLI' },
+    supplier: { label: 'الموردين', singular: 'مورد', labelEn: 'Suppliers', codePrefix: 'SUP' },
+    contractor: { label: 'المقاولين', singular: 'مقاول', labelEn: 'Contractors', codePrefix: 'CON' },
+    employee: { label: 'الموظفين والمهندسين', singular: 'موظف / مهندس', labelEn: 'Employees', codePrefix: 'EMP' },
+    worker: { label: 'العمال', singular: 'عامل', labelEn: 'Workers', codePrefix: 'WRK' }
+  };
+
+  const KIND_FIELDS = {
+    client: ['code', 'name', 'phone', 'taxNo', 'activity', 'openingBalance', 'creditDays', 'notes', 'archived'],
+    supplier: ['code', 'name', 'phone', 'taxNo', 'activity', 'openingBalance', 'creditDays', 'notes', 'archived'],
+    contractor: ['code', 'name', 'phone', 'taxNo', 'activity', 'openingBalance', 'creditDays', 'notes', 'archived'],
+    employee: ['code', 'name', 'jobTitle', 'phone', 'openingBalance', 'projectCode', 'projectName', 'notes', 'archived'],
+    worker: ['code', 'name', 'jobTitle', 'dailyWage', 'phone', 'openingBalance', 'projectCode', 'projectName', 'notes', 'archived']
+  };
+
+  function fieldsForKind(kind) {
+    const info = PARTY_KIND_INFO[kind];
+    return KIND_FIELDS[kind].map((key) => {
+      const def = FIELD_DEFS[key];
+      const field = Object.assign({}, def, { aliases: def.aliases.slice() });
+      if (key === 'name') {
+        field.label = 'اسم ال' + info.singular.replace(' / ', ' / ال');
+        field.aliases = field.aliases.concat([
+          'اسم ال' + info.singular, info.singular, info.label,
+          kind === 'employee' ? 'اسم الموظف' : '', kind === 'employee' ? 'اسم المهندس' : ''
+        ].filter(Boolean));
+      }
+      if (key === 'code') field.aliases = field.aliases.concat(['كود ال' + info.singular]);
+      if (key === 'openingBalance' && (kind === 'employee' || kind === 'worker')) {
+        field.label = 'عليه سلف / عهد قديمة (جنيه)';
+      }
+      return field;
+    });
+  }
+
+  /**
+   * IMPORT_TYPES: مخطط كل نوع جهة قابل للاستيراد.
+   * { kind, label, singular, labelEn, sheetName, codePrefix,
+   *   fields: [{ key, label, labelEn, type, required?, aliases }] }
+   * الاسم وحده إجباري؛ الباقي اختياري. خطة الاستيراد تقبل أيضًا أي عمود
+   * معروف آخر (مثل الرقم الضريبي للموظف) حتى لو مش في قالب النوع.
+   */
+  const IMPORT_TYPES = {};
+  for (const kind of Object.keys(PARTY_KIND_INFO)) {
+    const info = PARTY_KIND_INFO[kind];
+    IMPORT_TYPES[kind] = {
+      kind,
+      label: info.label,
+      singular: info.singular,
+      labelEn: info.labelEn,
+      sheetName: sanitizeSheetName('قالب ' + info.label),
+      codePrefix: info.codePrefix,
+      fields: fieldsForKind(kind)
+    };
+  }
+
+  const TEMPLATE_EXAMPLES = {
+    client: { code: '', name: 'مثال: شركة النور للتطوير (احذف هذا الصف قبل الاستيراد)', phone: '01012345678', taxNo: '123-456-789', activity: 'تطوير عقاري', openingBalance: 0, creditDays: 30, notes: '', archived: 'لا' },
+    supplier: { code: '', name: 'مثال: مورد حديد التسليح (احذف هذا الصف قبل الاستيراد)', phone: '01112345678', taxNo: '123-456-789', activity: 'توريد حديد تسليح', openingBalance: 0, creditDays: 45, notes: '', archived: 'لا' },
+    contractor: { code: '', name: 'مثال: مقاول أعمال الخرسانات (احذف هذا الصف قبل الاستيراد)', phone: '01212345678', taxNo: '', activity: 'خرسانات', openingBalance: 0, creditDays: 15, notes: '', archived: 'لا' },
+    employee: { code: '', name: 'مثال: مهندس موقع (احذف هذا الصف قبل الاستيراد)', jobTitle: 'مهندس موقع', phone: '01012345678', openingBalance: 0, projectCode: '', projectName: '', notes: '', archived: 'لا' },
+    worker: { code: '', name: 'مثال: عامل بناء (احذف هذا الصف قبل الاستيراد)', jobTitle: 'بنا', dailyWage: 350, phone: '01112345678', openingBalance: 0, projectCode: '', projectName: '', notes: '', archived: 'لا' }
+  };
+
+  /**
+   * templateRows(kind, options?) -> صفوف قالب الاستيراد:
+   * الصف الأول عناوين عربية، والثاني مثال توضيحي (options.example=false لحذفه).
+   * الكود يترك فارغًا فيتولد تلقائيًا عند الاستيراد/الحفظ.
+   */
+  function templateRows(kind, options) {
+    const type = IMPORT_TYPES[kind];
+    if (!type) throw new Error('نوع جهة غير معروف: ' + kind);
+    const rows = [type.fields.map(f => f.label)];
+    if (!options || options.example !== false) {
+      const example = TEMPLATE_EXAMPLES[kind] || {};
+      rows.push(type.fields.map(f => (example[f.key] != null ? example[f.key] : '')));
+    }
+    return rows;
+  }
+
+  /** شيت قالب جاهز لـmakeXlsx */
+  function templateSheet(kind, options) {
+    const type = IMPORT_TYPES[kind];
+    if (!type) throw new Error('نوع جهة غير معروف: ' + kind);
+    return { name: type.sheetName, rows: templateRows(kind, options), rtl: true };
+  }
+
+  /* ================= خطة استيراد الجهات ================= */
+
+  let importIdCounter = 0;
+  function defaultImportId(kind) {
+    importIdCounter++;
+    return 'pty-import-' + Date.now().toString(36) + '-' + importIdCounter.toString(36) +
+      '-' + Math.random().toString(36).slice(2, 8);
+  }
+
+  /* خريطة عنوان منظم -> مفتاح حقل، لكل الحقول المعروفة (مش قالب النوع بس) */
+  function headerFieldMap(kind) {
+    const map = new Map();
+    const defs = [];
+    // حقول النوع أولًا حتى تكسب أسماؤها الخاصة عند أي تعارض
+    for (const f of IMPORT_TYPES[kind].fields) defs.push(f);
+    for (const key of Object.keys(FIELD_DEFS)) {
+      if (!defs.some(f => f.key === key)) defs.push(FIELD_DEFS[key]);
+    }
+    for (const def of defs) {
+      const base = FIELD_DEFS[def.key] || {};
+      const labels = [def.label, def.labelEn, def.key, base.label, base.labelEn]
+        .concat(def.aliases || [], base.aliases || []);
+      for (const label of labels) {
+        const norm = normalizeHeader(label);
+        if (norm && !map.has(norm)) map.set(norm, def.key);
+      }
+    }
+    return map;
+  }
+
+  function isEmptyCell(v) {
+    return v == null || (typeof v === 'string' && v.trim() === '');
+  }
+  function isEmptyRow(row) {
+    if (Array.isArray(row)) return row.every(isEmptyCell);
+    if (isObj(row)) return Object.values(row).every(isEmptyCell);
+    return true;
+  }
+  function clonePlain(v) {
+    return v == null ? v : JSON.parse(JSON.stringify(v));
+  }
+
+  /**
+   * planPartyImport({ kind, rows, existingParties, projects,
+   *                   duplicateMode, idFactory, hasHeader })
+   * ------------------------------------------------------------------
+   * يبني خطة استيراد ومعاينة بدون حفظ وبدون تعديل existingParties.
+   * rows: مصفوفة صفوف (أول صف عناوين عربي/إنجليزي) كما ترجع من
+   * parseXlsx/parseCsv، أو مصفوفة كائنات بمفاتيح عربية/إنجليزية.
+   * hasHeader=false: الأعمدة بترتيب قالب النوع.
+   * duplicateMode: 'skip' (افتراضي) يتجاهل المكرر، 'update' يدمج فوق
+   * الموجود محافظًا على id/code/kind وبدون مسح حقول فارغة من الملف.
+   * المطابقة داخل نفس النوع فقط: بالكود ثم الموبايل المنظف ثم الاسم
+   * المنظف. التكرار داخل الملف نفسه يُكشف ويُتخطى دائمًا.
+   * يرجع { ok, itemsToSave, preview, summary, errors, warnings }:
+   *  ok تعني أن الخطة قابلة للتنفيذ (العناوين/النوع سليمة) حتى لو في
+   *  صفوف خاطئة — راجع summary.errors. itemsToSave هي ما يُحفظ فعلًا.
+   *  preview[i]: { rowNumber, status, name, code, phone, matchId,
+   *    matchReason, errors, warnings, item }
+   *    status: 'new'|'duplicate'|'update'|'error'
+   *    matchReason: 'code'|'phone'|'name'|'file-code'|'file-phone'|'file-name'|null
+   *  summary: { total, new, duplicates, updates, errors, skipped, emptyRows }
+   */
+  function planPartyImport(input) {
+    const opts = input || {};
+    const kind = opts.kind;
+    const duplicateMode = opts.duplicateMode === 'update' ? 'update' : 'skip';
+    const summary = { total: 0, new: 0, duplicates: 0, updates: 0, errors: 0, skipped: 0, emptyRows: 0 };
+    const result = { ok: false, itemsToSave: [], preview: [], summary, errors: [], warnings: [] };
+
+    if (!IMPORT_TYPES[kind]) {
+      result.errors.push('نوع جهة غير معروف: ' + kind);
+      return result;
+    }
+    const rows = arr(opts.rows);
+    const existingParties = arr(opts.existingParties);
+    const projects = arr(opts.projects);
+    const idFactory = typeof opts.idFactory === 'function'
+      ? opts.idFactory : () => defaultImportId(kind);
+
+    /* --- تحديد الأعمدة --- */
+    const fieldMap = headerFieldMap(kind);
+    const objectRows = rows.length > 0 && rows.every(r => isObj(r));
+    let columnFields = null; // مصفوفة مفتاح حقل/null لكل عمود
+    let dataStart = 0;
+
+    if (objectRows) {
+      // كائنات: كل صف يترجم بمفاتيحه مباشرة
+    } else if (opts.hasHeader === false) {
+      columnFields = IMPORT_TYPES[kind].fields.map(f => f.key);
+    } else {
+      const headerRow = arr(rows[0]);
+      columnFields = headerRow.map((h) => {
+        if (isEmptyCell(h)) return null;
+        const key = fieldMap.get(normalizeHeader(h));
+        if (!key) result.warnings.push('عمود غير معروف هيتم تجاهله: «' + trim(h) + '»');
+        return key || null;
+      });
+      const seenFields = new Set();
+      columnFields = columnFields.map((key, i) => {
+        if (key && seenFields.has(key)) {
+          result.warnings.push('عمود مكرر لنفس الحقل هيتم تجاهله: «' + trim(headerRow[i]) + '»');
+          return null;
+        }
+        if (key) seenFields.add(key);
+        return key;
+      });
+      dataStart = 1;
+      if (!columnFields.includes('name')) {
+        result.errors.push('مش لاقي عمود الاسم في أول صف — نزّل القالب واكتب العناوين زي ما هي');
+        return result;
+      }
+    }
+
+    function rowValues(row) {
+      const values = {};
+      if (objectRows) {
+        for (const [rawKey, v] of Object.entries(row)) {
+          const key = fieldMap.get(normalizeHeader(rawKey));
+          if (key && !(key in values)) values[key] = v;
+        }
+      } else {
+        arr(row).forEach((v, i) => {
+          const key = columnFields[i];
+          if (key && !(key in values)) values[key] = v;
+        });
+      }
+      return values;
+    }
+
+    /* --- فهارس المطابقة (نفس النوع فقط) --- */
+    const sameKind = existingParties.filter(p => p && p.kind === kind);
+    const indexBy = (fn) => {
+      const map = new Map();
+      for (const p of sameKind) {
+        const key = fn(p);
+        if (key && !map.has(key)) map.set(key, p);
+      }
+      return map;
+    };
+    const byCode = indexBy(p => trim(p.code).toUpperCase());
+    const byPhone = indexBy(p => normalizePhone(p.phone));
+    const byName = indexBy(p => normalizeName(p.name));
+
+    /* أكواد مستخدمة عالميًا لتوليد كود جديد بلا تصادم */
+    const usedCodes = new Set(existingParties.map(p => trim(p && p.code).toUpperCase()).filter(Boolean));
+    const prefix = IMPORT_TYPES[kind].codePrefix;
+    let codeSeq = 0;
+    for (const code of usedCodes) {
+      const m = code.match(new RegExp('^' + prefix + '-(\\d+)$'));
+      if (m) codeSeq = Math.max(codeSeq, parseInt(m[1], 10));
+    }
+    function nextCode() {
+      let code;
+      do {
+        codeSeq++;
+        code = prefix + '-' + String(codeSeq).padStart(4, '0');
+      } while (usedCodes.has(code));
+      usedCodes.add(code);
+      return code;
+    }
+
+    /* مشروع بالكود ثم بالاسم المنظف */
+    function findProject(codeValue, nameValue) {
+      let byCodeHit = null;
+      let byNameHit = null;
+      if (!isEmptyCell(codeValue)) {
+        const wanted = trim(codeValue).toUpperCase();
+        byCodeHit = projects.find(p => p &&
+          (trim(p.code).toUpperCase() === wanted || trim(p.id).toUpperCase() === wanted)) || null;
+      }
+      if (!isEmptyCell(nameValue)) {
+        const wanted = normalizeName(nameValue);
+        byNameHit = projects.find(p => p && normalizeName(p.name) === wanted) || null;
+      }
+      return { byCodeHit, byNameHit };
+    }
+
+    const seenInFile = { code: new Map(), phone: new Map(), name: new Map() };
+
+    for (let i = dataStart; i < rows.length; i++) {
+      const row = rows[i];
+      const rowNumber = i + 1; // رقم الصف في الشيت (العناوين صف 1)
+      if (isEmptyRow(row)) { summary.emptyRows++; continue; }
+      summary.total++;
+      const values = rowValues(row);
+      const present = (key) => key in values && !isEmptyCell(values[key]);
+      const errors = [];
+      const warnings = [];
+
+      const name = trim(values.name).replace(/\s+/g, ' ');
+      if (!name) errors.push('الاسم فارغ');
+      const fileCode = present('code') ? trim(values.code) : '';
+      const phone = present('phone') ? normalizePhone(values.phone) : '';
+      if (present('phone')) {
+        if (!/^\+?\d+$/.test(phone) || phone.replace(/\D/g, '').length < 7 ||
+            phone.replace(/\D/g, '').length > 15) {
+          errors.push('رقم الموبايل غير صالح: «' + trim(values.phone) + '»');
+        } else if (/^01/.test(phone) && phone.length !== 11) {
+          errors.push('رقم الموبايل المصري لازم يكون 11 رقم: «' + trim(values.phone) + '»');
+        } else if (/^0/.test(phone) && phone.length < 9) {
+          errors.push('رقم التليفون قصير: «' + trim(values.phone) + '»');
+        }
+      }
+
+      const numbers = {};
+      for (const key of ['dailyWage', 'openingBalance', 'creditDays']) {
+        if (!present(key)) continue;
+        const n = parseNumber(values[key]);
+        if (n == null) errors.push('قيمة رقمية غير صالحة في «' + FIELD_DEFS[key].label + '»: «' + trim(values[key]) + '»');
+        else numbers[key] = n;
+      }
+      if (numbers.dailyWage != null && numbers.dailyWage < 0) errors.push('اليومية ما ينفعش تكون بالسالب');
+      if (numbers.creditDays != null) {
+        if (numbers.creditDays < 0) errors.push('مهلة السداد ما ينفعش تكون بالسالب');
+        else if (!Number.isInteger(numbers.creditDays)) {
+          warnings.push('مهلة السداد اتقربت لعدد أيام صحيح');
+          numbers.creditDays = Math.round(numbers.creditDays);
+        }
+      }
+      if (numbers.openingBalance != null && numbers.openingBalance < 0) {
+        warnings.push('رصيد أول المدة بالسالب — اتأكد إنه مقصود');
+      }
+
+      let archivedValue;
+      if (present('archived')) {
+        archivedValue = parseBoolean(values.archived);
+        if (archivedValue == null) warnings.push('قيمة «مؤرشف؟» مش مفهومة وهيتم تجاهلها: «' + trim(values.archived) + '»');
+      }
+
+      /* المشروع المرتبط (عامل/موظف) */
+      let projectId = null;
+      let projectResolved = false;
+      if (present('projectCode') || present('projectName')) {
+        const { byCodeHit, byNameHit } = findProject(values.projectCode, values.projectName);
+        const applies = kind === 'employee' || kind === 'worker';
+        if (byCodeHit && byNameHit && byCodeHit.id !== byNameHit.id) {
+          errors.push('كود المشروع واسم المشروع مش لنفس المشروع');
+        } else if (byCodeHit || byNameHit) {
+          projectId = (byCodeHit || byNameHit).id;
+          projectResolved = true;
+          if (!applies) warnings.push('ربط المشروع للعمال والموظفين بس — هيتم تجاهله هنا');
+        } else if (applies) {
+          errors.push('المشروع مش موجود: «' + trim(values.projectCode || values.projectName) + '»');
+        } else {
+          warnings.push('المشروع المذكور مش موجود وهيتم تجاهله: «' + trim(values.projectCode || values.projectName) + '»');
+        }
+      }
+
+      const previewEntry = {
+        rowNumber, status: 'error', name, code: fileCode, phone,
+        matchId: null, matchReason: null, errors, warnings, item: null
+      };
+      result.preview.push(previewEntry);
+      if (errors.length) { summary.errors++; continue; }
+
+      /* --- المطابقة مع الموجود --- */
+      let match = null;
+      let matchReason = null;
+      const codeHit = fileCode ? byCode.get(fileCode.toUpperCase()) : null;
+      const phoneHit = phone ? byPhone.get(phone) : null;
+      const nameHit = byName.get(normalizeName(name));
+      if (codeHit) { match = codeHit; matchReason = 'code'; }
+      else if (phoneHit) { match = phoneHit; matchReason = 'phone'; }
+      else if (nameHit) { match = nameHit; matchReason = 'name'; }
+      if (match) {
+        const others = [codeHit, phoneHit, nameHit].filter(p => p && p.id !== match.id);
+        if (others.length) warnings.push('في تعارض مطابقة: بيانات الصف بتشير لأكتر من جهة موجودة — اعتمدنا المطابقة بال' +
+          (matchReason === 'code' ? 'كود' : matchReason === 'phone' ? 'موبايل' : 'اسم'));
+        if (fileCode && match.code && fileCode.toUpperCase() !== trim(match.code).toUpperCase()) {
+          warnings.push('الكود في الملف مختلف عن كود الجهة الموجودة — الكود الموجود هيفضل زي ما هو');
+        }
+      }
+
+      /* --- تكرار داخل الملف نفسه --- */
+      const fileKeys = {
+        code: fileCode ? fileCode.toUpperCase() : '',
+        phone,
+        name: normalizeName(name)
+      };
+      let fileDup = null;
+      let fileDupReason = null;
+      for (const key of ['code', 'phone', 'name']) {
+        if (fileKeys[key] && seenInFile[key].has(fileKeys[key])) {
+          fileDup = seenInFile[key].get(fileKeys[key]);
+          fileDupReason = 'file-' + key;
+          break;
+        }
+      }
+      // صف يطابق نفس الجهة الموجودة اللي طابقها صف سابق = تكرار داخل الملف برضه
+      if (!fileDup && match && seenInFile.matchIds && seenInFile.matchIds.has(match.id)) {
+        fileDup = seenInFile.matchIds.get(match.id);
+        fileDupReason = 'file-' + matchReason;
+      }
+
+      /* --- بناء العنصر --- */
+      const textField = (key) => (present(key) ? trim(values[key]) : '');
+      function overlay(item, onlyPresent) {
+        item.name = name;
+        const setText = (key, target) => {
+          if (present(key)) item[target || key] = textField(key);
+          else if (!onlyPresent && !(target || key in item)) item[target || key] = '';
+        };
+        setText('phone'); if (present('phone')) item.phone = phone;
+        setText('taxNo'); setText('notes');
+        if (kind === 'employee' || kind === 'worker') {
+          const job = textField('jobTitle') || textField('activity');
+          if (job) { item.jobTitle = job; item.activity = job; }
+          else if (!onlyPresent) { item.jobTitle = item.jobTitle || ''; item.activity = item.activity || ''; }
+        } else {
+          setText('activity');
+          if (!onlyPresent) item.jobTitle = item.jobTitle || '';
+        }
+        for (const key of ['dailyWage', 'openingBalance', 'creditDays']) {
+          if (key in numbers) item[key] = money2(numbers[key]);
+          else if (!onlyPresent && !(key in item)) item[key] = 0;
+        }
+        if (projectResolved && (kind === 'employee' || kind === 'worker')) item.projectId = projectId;
+        else if (!onlyPresent && !('projectId' in item)) item.projectId = null;
+        if (archivedValue != null) {
+          if (archivedValue) item.archived = true;
+          else { delete item.archived; delete item.archivedAt; }
+        }
+        return item;
+      }
+
+      if (fileDup) {
+        previewEntry.status = 'duplicate';
+        previewEntry.matchId = fileDup.id;
+        previewEntry.matchReason = fileDupReason;
+        previewEntry.code = fileCode || fileDup.code || '';
+        warnings.push('مكرر داخل الملف نفسه (صف ' + fileDup.rowNumber + ') — هيتم تخطيه');
+        summary.duplicates++;
+        summary.skipped++;
+        continue;
+      }
+
+      let item;
+      if (match && duplicateMode === 'update') {
+        item = overlay(clonePlain(match), true);
+        item.id = match.id;
+        item.kind = kind;
+        item.code = match.code || fileCode || nextCode();
+        previewEntry.status = 'update';
+        previewEntry.matchId = match.id;
+        previewEntry.matchReason = matchReason;
+        previewEntry.code = item.code;
+        previewEntry.item = item;
+        result.itemsToSave.push(item);
+        summary.updates++;
+      } else if (match) {
+        item = overlay({
+          id: match.id, kind, code: match.code || fileCode,
+          phone: '', taxNo: '', activity: '', jobTitle: '',
+          dailyWage: 0, openingBalance: 0, creditDays: 0, notes: '', projectId: null
+        }, false);
+        previewEntry.status = 'duplicate';
+        previewEntry.matchId = match.id;
+        previewEntry.matchReason = matchReason;
+        previewEntry.code = item.code;
+        previewEntry.item = item; // مرشح للعرض فقط — مش هيتحفظ
+        summary.duplicates++;
+        summary.skipped++;
+      } else {
+        const code = fileCode || nextCode();
+        if (fileCode) usedCodes.add(fileCode.toUpperCase());
+        item = overlay({
+          id: idFactory(kind, rowNumber), kind, code,
+          phone: '', taxNo: '', activity: '', jobTitle: '',
+          dailyWage: 0, openingBalance: 0, creditDays: 0, notes: '', projectId: null
+        }, false);
+        previewEntry.status = 'new';
+        previewEntry.code = code;
+        previewEntry.item = item;
+        result.itemsToSave.push(item);
+        summary.new++;
+      }
+
+      /* تسجيل الصف المقبول لكشف تكرار اللي بعده */
+      const record = { id: item.id, code: item.code, rowNumber };
+      for (const key of ['code', 'phone', 'name']) {
+        const k = key === 'code' ? trim(item.code).toUpperCase()
+          : key === 'phone' ? phone : normalizeName(name);
+        if (k && !seenInFile[key].has(k)) seenInFile[key].set(k, record);
+      }
+      if (match) {
+        if (!seenInFile.matchIds) seenInFile.matchIds = new Map();
+        if (!seenInFile.matchIds.has(match.id)) seenInFile.matchIds.set(match.id, record);
+      }
+    }
+
+    result.ok = result.errors.length === 0;
+    return result;
+  }
+
+  /* ================= تصدير مجموعات البيانات ================= */
+
+  const PARTY_KIND_LABELS = {
+    client: 'عميل', supplier: 'مورد', contractor: 'مقاول',
+    employee: 'موظف / مهندس', worker: 'عامل', other: 'جهة أخرى'
+  };
+  const TX_KIND_LABELS = {
+    receipt: 'قبض', payment: 'صرف', transfer: 'تحويل',
+    owner_in: 'صاحب الشركة حط فلوس', owner_out: 'صاحب الشركة أخد فلوس'
+  };
+  const BILLING_KIND_LABELS = {
+    client_cert: 'مستخلص عميل', contractor_cert: 'مستخلص مقاول',
+    supplier_invoice: 'فاتورة مورد'
+  };
+  const STOCK_KIND_LABELS = { in: 'وارد مخزن', issue: 'صرف على مشروع', return: 'مرتجع من مشروع' };
+  const ACCOUNT_TYPE_LABELS = {
+    cash: 'خزينة', bank: 'بنك', wallet: 'محفظة', check: 'شيكات تحت التحصيل'
+  };
+  const STATUS_LABELS = {
+    approved: 'معتمد', draft: 'مسودة', rejected: 'مرفوض', pending: 'قيد الانتظار',
+    issued: 'صادر', received: 'وارد', collected: 'اتحصّل', paid: 'اتدفع',
+    bounced: 'رجع بدون رصيد', cancelled: 'ملغي', open: 'مفتوح', closed: 'مقفول',
+    active: 'نشط', inactive: 'موقوف'
+  };
+  const labelOf = (map, key) => map[key] || str(key);
+  const archivedLabel = (item) => (item && item.archived === true ? 'مؤرشف' : 'نشط');
+
+  function tryLogic(fn, fallback) {
+    try {
+      const v = fn();
+      return v == null ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  /* بدائل آمنة لو Logic مش متاح — نفس اتجاهات logic.js الأساسية */
+  function fallbackPartyBalance(state, party) {
+    if (!party) return 0;
+    const opening = numOr(party.openingBalance);
+    let bal = (party.kind === 'client' || party.kind === 'employee' || party.kind === 'worker')
+      ? opening : -opening;
+    for (const b of arr(state.billings)) {
+      if (b.partyId !== party.id || b.status === 'rejected') continue;
+      const net = numOr(b.net != null ? b.net : b.gross) + numOr(b.retention);
+      bal += b.kind === 'client_cert' ? net : -net;
+    }
+    for (const tx of arr(state.transactions)) {
+      if (tx.cancelled) continue;
+      for (const al of arr(tx.allocations)) {
+        if (al.partyId !== party.id) continue;
+        if (tx.kind === 'receipt') bal -= numOr(al.amount);
+        else if (tx.kind === 'payment') bal += numOr(al.amount);
+      }
+    }
+    for (const adv of arr(state.advances)) {
+      if (adv.partyId !== party.id) continue;
+      bal += numOr(adv.amount) - settledAmount(adv);
+    }
+    return money2(bal);
+  }
+  function settledAmount(adv) {
+    if (!adv) return 0;
+    if (adv.settled === true) return numOr(adv.amount);
+    const n = Number(adv.settled);
+    return Number.isFinite(n) && n > 0 ? Math.min(n, numOr(adv.amount)) : 0;
+  }
+  function fallbackBillingPaid(state, billing) {
+    let total = 0;
+    for (const tx of arr(state.transactions)) {
+      if (tx.cancelled) continue;
+      for (const al of arr(tx.allocations)) {
+        if (al.billingId === billing.id) total += numOr(al.amount);
+      }
+    }
+    if (total > 0) return money2(total);
+    return numOr(billing.paid) > 0 ? money2(billing.paid) : 0;
+  }
+  function accountLineDirection(tx, line) {
+    if (tx.kind === 'receipt' || tx.kind === 'owner_in') return 'in';
+    if (tx.kind === 'transfer') return line && line.dir === 'in' ? 'in' : 'out';
+    return 'out';
+  }
+  function fallbackAccountMovements(state, accountId) {
+    let inn = 0;
+    let out = 0;
+    for (const tx of arr(state.transactions)) {
+      if (tx.cancelled) continue;
+      for (const line of arr(tx.lines)) {
+        if (line.accountId !== accountId) continue;
+        if (accountLineDirection(tx, line) === 'in') inn += numOr(line.amount);
+        else out += numOr(line.amount);
+      }
+    }
+    return { in: money2(inn), out: money2(out) };
+  }
+  function projectCodeFallback(state, project) {
+    if (!project) return '';
+    if (project.code) return str(project.code);
+    const m = str(project.id).match(/(\d{3,})/);
+    if (m) return 'P-' + m[1];
+    const idx = arr(state.projects).findIndex(x => x.id === project.id);
+    return 'P-' + (1024 + Math.max(0, idx));
+  }
+
+  function makeDataset(id, title, section, columns, rows, extra) {
+    return Object.assign({
+      id, title, section,
+      sheetName: sanitizeSheetName(title),
+      columns, rows
+    }, extra || {});
+  }
+  /** تحويل dataset لشيت جاهز لـmakeXlsx (العناوين أول صف) */
+  function datasetToSheet(dataset) {
+    return {
+      name: dataset.sheetName || dataset.title,
+      rows: [arr(dataset.columns)].concat(arr(dataset.rows)),
+      rtl: true
+    };
+  }
+  const datasetsToSheets = (datasets) => arr(datasets).map(datasetToSheet);
+
+  /**
+   * exportDatasets(state, Logic, options?) -> [dataset]
+   * كل dataset: { id, title, sheetName, columns, rows, section }
+   * section مفتاح صلاحية إنجليزي (clients/suppliers/contractors/
+   * employees/workers/projects/billings/checks/accounts/advances/
+   * warehouse/vouchers) لربط الواجهة بالصلاحيات مباشرة.
+   * rows بيانات فقط (بدون صف العناوين — columns هي العناوين).
+   * الأقسام: clients/suppliers/contractors/employees/workers/projects/
+   * billings/checks/accounts/accountMovements/advances/
+   * warehouseMaterials/stockMoves/transactions.
+   * الأرقام رقمية والتواريخ نص ISO. لا تشمل باسوردات ولا مستخدمين
+   * ولا مرفقات أبدًا. options: { includeTransactions=true,
+   * includeArchived=true, only: [ids] }.
+   * يستخدم Logic لحساب الأرصدة إن توفر، وإلا بديل آمن بنفس الاتجاهات.
+   */
+  function exportDatasets(state, Logic, options) {
+    const s = state || {};
+    const L = Logic || {};
+    const opts = options || {};
+    const includeArchived = opts.includeArchived !== false;
+    const parties = arr(s.parties);
+    const projects = arr(s.projects);
+    const accounts = arr(s.accounts);
+    const partyById = byIdMap(parties);
+    const projectById = byIdMap(projects);
+    const accountById = byIdMap(accounts);
+    const materialById = byIdMap(arr(s.materials));
+    const keep = (item) => includeArchived || !(item && item.archived === true);
+    const partyName = (id) => (partyById.get(id) || {}).name || '';
+    const partyCode = (id) => (partyById.get(id) || {}).code || '';
+    const projectName = (id) => (projectById.get(id) || {}).name || '';
+    const projectCode = (project) => (typeof L.projectCodeOf === 'function'
+      ? tryLogic(() => L.projectCodeOf(s, project), projectCodeFallback(s, project))
+      : projectCodeFallback(s, project));
+    const projectCodeById = (id) => (projectById.get(id) ? projectCode(projectById.get(id)) : '');
+    const partyBalance = (party) => (typeof L.partyBalance === 'function'
+      ? tryLogic(() => L.partyBalance(s, party.id), fallbackPartyBalance(s, party))
+      : fallbackPartyBalance(s, party));
+
+    const datasets = [];
+
+    /* --- الجهات بأنواعها --- */
+    const partyDatasetDefs = [
+      ['clients', 'client', 'العملاء'], ['suppliers', 'supplier', 'الموردين'],
+      ['contractors', 'contractor', 'المقاولين'], ['employees', 'employee', 'الموظفين والمهندسين'],
+      ['workers', 'worker', 'العمال']
+    ];
+    for (const [id, kind, title] of partyDatasetDefs) {
+      const isStaff = kind === 'employee' || kind === 'worker';
+      const columns = ['الكود', 'الاسم', 'رقم الموبايل'];
+      if (!isStaff) columns.push('الرقم الضريبي', 'النشاط');
+      else columns.push('الوظيفة / المسمى');
+      if (kind === 'worker') columns.push('اليومية (جنيه)');
+      if (isStaff) columns.push('المشروع المرتبط', 'كود المشروع');
+      columns.push(isStaff ? 'سلف / عهد قديمة (جنيه)' : 'رصيد أول المدة (جنيه)');
+      if (!isStaff) columns.push('مهلة السداد (يوم)');
+      columns.push('الرصيد الحالي (موجب = لينا عنده، سالب = علينا له)', 'الحالة', 'ملاحظات');
+
+      const rows = parties.filter(p => p && p.kind === kind && keep(p))
+        .slice()
+        .sort((a, b) => str(a.code).localeCompare(str(b.code)) ||
+          str(a.name).localeCompare(str(b.name), 'ar'))
+        .map((p) => {
+          const row = [str(p.code), str(p.name), str(p.phone)];
+          if (!isStaff) row.push(str(p.taxNo), str(p.activity));
+          else row.push(str(p.jobTitle || p.activity));
+          if (kind === 'worker') row.push(money2(p.dailyWage));
+          if (isStaff) row.push(projectName(p.projectId), projectCodeById(p.projectId));
+          row.push(money2(p.openingBalance));
+          if (!isStaff) row.push(numOr(p.creditDays));
+          row.push(money2(partyBalance(p)), archivedLabel(p), str(p.notes));
+          return row;
+        });
+      datasets.push(makeDataset(id, title, id, columns, rows));
+    }
+
+    /* --- المشاريع --- */
+    {
+      const columns = ['كود المشروع', 'اسم المشروع', 'العميل', 'قيمة العقد (جنيه)',
+        'المحصل (جنيه)', 'المدفوع (جنيه)', 'المستحق علينا (جنيه)',
+        'المتبقي من قيمة العقد (جنيه)', 'قيمة المستخلصات المعتمدة (جنيه)',
+        'خطة التكلفة (جنيه)', 'تكلفة المواد من المخزن (جنيه)',
+        'التكلفة الفعلية (جنيه)', 'الربح المتوقع (جنيه)', 'صافي النقدي (جنيه)',
+        'احتجاز عند العملاء (جنيه)', 'احتجاز محتجزينه (جنيه)',
+        'تاريخ البدء', 'تاريخ التسليم / الانتهاء', 'الحالة', 'ملاحظات'];
+      const rows = projects.filter(keep).slice()
+        .sort((a, b) => str(a.name).localeCompare(str(b.name), 'ar'))
+        .map((pr) => {
+          const fallback = (() => {
+            let received = 0;
+            let paid = 0;
+            for (const tx of arr(s.transactions)) {
+              if (tx.cancelled) continue;
+              for (const al of arr(tx.allocations)) {
+                if (al.projectId !== pr.id) continue;
+                if (tx.kind === 'receipt') received += numOr(al.amount);
+                else if (tx.kind === 'payment') paid += numOr(al.amount);
+              }
+            }
+            const contractValue = numOr(pr.contractValue);
+            return {
+              contractValue, received: money2(received), paid: money2(paid),
+              owed: 0, remaining: Math.max(0, contractValue - received),
+              certified: 0, plannedCost: 0, materialsCost: 0,
+              actualCost: money2(paid),
+              expectedProfit: money2(contractValue - paid),
+              net: money2(received - paid),
+              retentionHeldForUs: 0, retentionHeldByUs: 0
+            };
+          })();
+          const sum = typeof L.projectSummary === 'function'
+            ? tryLogic(() => L.projectSummary(s, pr.id), fallback) : fallback;
+          return [
+            projectCode(pr), str(pr.name), partyName(pr.clientId),
+            money2(sum.contractValue), money2(sum.received), money2(sum.paid),
+            money2(sum.owed), money2(sum.remaining), money2(sum.certified),
+            money2(sum.plannedCost), money2(sum.materialsCost),
+            money2(sum.actualCost), money2(sum.expectedProfit), money2(sum.net),
+            money2(sum.retentionHeldForUs), money2(sum.retentionHeldByUs),
+            dateOnly(pr.startDate), dateOnly(pr.deliveryDate || pr.endDate),
+            archivedLabel(pr), str(pr.notes)
+          ];
+        });
+      datasets.push(makeDataset('projects', 'المشاريع', 'projects', columns, rows));
+    }
+
+    /* --- المستخلصات والفواتير --- */
+    {
+      const columns = ['الرقم', 'النوع', 'التاريخ', 'تاريخ الاستحقاق', 'الجهة', 'كود الجهة',
+        'المشروع', 'كود المشروع', 'الإجمالي (جنيه)', 'الاحتجاز (جنيه)',
+        'خصم ضريبة (جنيه)', 'ضريبة قيمة مضافة (جنيه)', 'الصافي (جنيه)',
+        'المدفوع / المحصل (جنيه)', 'المتبقي (جنيه)', 'الحالة', 'الوصف'];
+      const rows = arr(s.billings).filter(keep).slice()
+        .sort((a, b) => str(a.date).localeCompare(str(b.date)) ||
+          str(a.number).localeCompare(str(b.number)))
+        .map((b) => {
+          const net = money2(b.net != null ? b.net : b.gross);
+          const paid = typeof L.billingPaid === 'function'
+            ? tryLogic(() => L.billingPaid(s, b), fallbackBillingPaid(s, b))
+            : fallbackBillingPaid(s, b);
+          const remaining = typeof L.billingRemaining === 'function'
+            ? tryLogic(() => L.billingRemaining(s, b), money2(net - paid))
+            : money2(net - paid);
+          return [
+            str(b.number), labelOf(BILLING_KIND_LABELS, b.kind), dateOnly(b.date),
+            dateOnly(b.dueDate), partyName(b.partyId), partyCode(b.partyId),
+            projectName(b.projectId), projectCodeById(b.projectId),
+            money2(b.gross), money2(b.retention), money2(b.taxWithheld),
+            money2(b.vat), net, money2(paid), money2(remaining),
+            labelOf(STATUS_LABELS, b.status), str(b.description)
+          ];
+        });
+      datasets.push(makeDataset('billings', 'المستخلصات والفواتير', 'billings', columns, rows));
+    }
+
+    /* --- الشيكات --- */
+    {
+      const columns = ['رقم الشيك', 'الاتجاه', 'الجهة', 'كود الجهة', 'المشروع', 'كود المشروع',
+        'البنك / الحساب', 'المبلغ (جنيه)', 'تاريخ الإصدار', 'تاريخ الاستحقاق',
+        'الحالة', 'ملاحظات'];
+      const rows = arr(s.checks).slice()
+        .sort((a, b) => str(a.dueDate).localeCompare(str(b.dueDate)))
+        .map((c) => [
+          str(c.checkNo),
+          c.direction === 'in' ? 'وارد (لينا)' : c.direction === 'out' ? 'صادر (علينا)' : str(c.direction),
+          partyName(c.partyId), partyCode(c.partyId),
+          projectName(c.projectId), projectCodeById(c.projectId),
+          str(c.bankName || (accountById.get(c.accountId) || {}).name),
+          money2(c.amount), dateOnly(c.issueDate || c.date), dateOnly(c.dueDate),
+          labelOf(STATUS_LABELS, c.status), str(c.notes)
+        ]);
+      datasets.push(makeDataset('checks', 'الشيكات', 'checks', columns, rows));
+    }
+
+    /* --- الحسابات المالية --- */
+    {
+      const columns = ['اسم الحساب', 'النوع', 'البنك / الجهة', 'رقم الحساب', 'العملة',
+        'رصيد أول المدة', 'إجمالي داخل', 'إجمالي خارج', 'الرصيد الحالي', 'الحالة'];
+      const rows = accounts.slice()
+        .sort((a, b) => str(a.name).localeCompare(str(b.name), 'ar'))
+        .map((a) => {
+          const mv = typeof L.accountMovements === 'function'
+            ? tryLogic(() => L.accountMovements(s, a.id), fallbackAccountMovements(s, a.id))
+            : fallbackAccountMovements(s, a.id);
+          const balance = typeof L.accountBalance === 'function'
+            ? tryLogic(() => L.accountBalance(s, a.id),
+              money2(numOr(a.openingBalance) + mv.in - mv.out))
+            : money2(numOr(a.openingBalance) + mv.in - mv.out);
+          const currency = typeof L.currencyCodeOf === 'function'
+            ? tryLogic(() => L.currencyCodeOf(a), str(a.currency) || 'EGP')
+            : (str(a.currency) || 'EGP');
+          return [
+            str(a.name), labelOf(ACCOUNT_TYPE_LABELS, a.type), str(a.bankName),
+            str(a.accountNo), currency, money2(a.openingBalance),
+            money2(mv.in), money2(mv.out), money2(balance),
+            a.active === false ? 'موقوف' : 'نشط'
+          ];
+        });
+      datasets.push(makeDataset('accounts', 'الخزينة والبنوك والمحافظ', 'accounts', columns, rows));
+    }
+
+    /* --- حركات الخزينة والبنوك: صف لكل سطر حساب --- */
+    {
+      const columns = ['التاريخ', 'رقم الإذن', 'النوع', 'الحساب', 'طريقة الدفع',
+        'الجهة', 'المشروع', 'البيان', 'المسؤول عن الصرف', 'التصنيف',
+        'داخل (جنيه)', 'خارج (جنيه)', 'رصيد الحساب بعد الحركة (جنيه)'];
+      const running = new Map(accounts.map(a => [a.id, numOr(a.openingBalance)]));
+      const movementRows = [];
+      const txs = arr(s.transactions).filter(t => t && !t.cancelled).slice()
+        .sort((a, b) => str(a.date).localeCompare(str(b.date)) ||
+          str(a.voucherNo).localeCompare(str(b.voucherNo)) ||
+          str(a.id).localeCompare(str(b.id)));
+      for (const tx of txs) {
+        const allocs = arr(tx.allocations);
+        const partyNames = [...new Set(allocs.map(al => partyName(al.partyId)).filter(Boolean))].join('، ');
+        const projectNames = [...new Set(allocs.map(al => projectName(al.projectId)).filter(Boolean))].join('، ');
+        for (const line of arr(tx.lines)) {
+          const account = accountById.get(line.accountId);
+          const amount = money2(line.amount);
+          const dir = accountLineDirection(tx, line);
+          const before = running.has(line.accountId) ? running.get(line.accountId) : 0;
+          const after = money2(before + (dir === 'in' ? amount : -amount));
+          running.set(line.accountId, after);
+          movementRows.push([
+            dateOnly(tx.date), str(tx.voucherNo), labelOf(TX_KIND_LABELS, tx.kind),
+            account ? str(account.name) : str(line.accountId), str(line.method),
+            partyNames, projectNames, str(tx.description), str(tx.responsible),
+            str(tx.category),
+            dir === 'in' ? amount : 0, dir === 'out' ? amount : 0, after
+          ]);
+        }
+      }
+      datasets.push(makeDataset('accountMovements', 'حركات الخزينة والبنوك', 'accounts', columns, movementRows));
+    }
+
+    /* --- السلف والعهد --- */
+    {
+      const columns = ['رقم الإذن', 'التاريخ', 'الجهة', 'كود الجهة', 'نوع الجهة',
+        'المشروع', 'كود المشروع', 'المبلغ (جنيه)', 'المسوّى (جنيه)',
+        'المتبقي عليه (جنيه)', 'تاريخ التسوية', 'تاريخ الاستحقاق', 'الغرض', 'الحالة'];
+      const rows = arr(s.advances).slice()
+        .sort((a, b) => str(a.date).localeCompare(str(b.date)))
+        .map((adv) => {
+          const settled = typeof L.settledValue === 'function'
+            ? tryLogic(() => L.settledValue(adv), settledAmount(adv)) : settledAmount(adv);
+          const remaining = money2(numOr(adv.amount) - settled);
+          const party = partyById.get(adv.partyId);
+          return [
+            str(adv.voucherNo), dateOnly(adv.date), partyName(adv.partyId),
+            partyCode(adv.partyId), party ? labelOf(PARTY_KIND_LABELS, party.kind) : '',
+            projectName(adv.projectId), projectCodeById(adv.projectId),
+            money2(adv.amount), money2(settled), remaining,
+            dateOnly(adv.settledDate), dateOnly(adv.dueDate), str(adv.purpose),
+            remaining <= 0 ? 'مسوّاة بالكامل' : settled > 0 ? 'مسوّاة جزئيًا' : 'مفتوحة'
+          ];
+        });
+      datasets.push(makeDataset('advances', 'السلف والعهد', 'advances', columns, rows));
+    }
+
+    /* --- المخازن: أرصدة الأصناف --- */
+    {
+      const columns = ['كود الصنف', 'الصنف', 'الوحدة', 'المخزن / الموقع',
+        'الكمية الحالية', 'متوسط التكلفة (جنيه)', 'قيمة المخزون (جنيه)',
+        'الحد الأدنى', 'الحالة'];
+      let summary = null;
+      if (typeof L.stockSummary === 'function') {
+        summary = tryLogic(() => L.stockSummary(s), null);
+      }
+      if (!Array.isArray(summary)) {
+        const groups = new Map();
+        for (const mv of arr(s.stockMoves)) {
+          const key = mv.materialId + '|' + (mv.locationId || 'main');
+          if (!groups.has(key)) {
+            groups.set(key, {
+              materialId: mv.materialId, material: materialById.get(mv.materialId),
+              locationId: mv.locationId || 'main',
+              locationLabel: !mv.locationId || mv.locationId === 'main'
+                ? 'المخزن الرئيسي' : 'مخزن موقع «' + projectName(mv.locationId) + '»',
+              qty: 0, value: 0
+            });
+          }
+          const g = groups.get(key);
+          const sign = mv.kind === 'issue' ? -1 : 1;
+          g.qty += sign * numOr(mv.qty);
+          g.value += sign * numOr(mv.amount);
+        }
+        summary = [...groups.values()].map(g => Object.assign(g, {
+          qty: Math.round(g.qty * 1000) / 1000,
+          value: money2(g.value),
+          avgCost: g.qty > 0 ? money2(g.value / g.qty) : 0
+        }));
+      }
+      const seenMaterials = new Set(summary.map(r => r.materialId));
+      const rows = summary
+        .filter(r => keep(r.material || materialById.get(r.materialId) || {}))
+        .map((r) => {
+          const mat = r.material || materialById.get(r.materialId) || {};
+          return [
+            str(mat.code), str(mat.name), str(mat.unit), str(r.locationLabel),
+            numOr(r.qty), money2(r.avgCost), money2(r.value),
+            numOr(mat.minQty), archivedLabel(mat)
+          ];
+        });
+      // أصناف بلا أي حركة تظهر برصيد صفر حتى لا تختفي من التصدير
+      for (const mat of arr(s.materials)) {
+        if (!mat || seenMaterials.has(mat.id) || !keep(mat)) continue;
+        rows.push([str(mat.code), str(mat.name), str(mat.unit), 'المخزن الرئيسي',
+          0, 0, 0, numOr(mat.minQty), archivedLabel(mat)]);
+      }
+      rows.sort((a, b) => str(a[1]).localeCompare(str(b[1]), 'ar') ||
+        str(a[3]).localeCompare(str(b[3]), 'ar'));
+      datasets.push(makeDataset('warehouseMaterials', 'أرصدة المخازن', 'warehouse', columns, rows));
+    }
+
+    /* --- حركات المخازن --- */
+    {
+      const columns = ['التاريخ', 'الرقم', 'النوع', 'الصنف', 'كود الصنف', 'الوحدة',
+        'المخزن / الموقع', 'المشروع', 'كود المشروع', 'المورد',
+        'الكمية', 'سعر الوحدة (جنيه)', 'القيمة (جنيه)', 'المسؤول', 'ملاحظات'];
+      const locationLabel = (locationId) => {
+        if (typeof L.locationLabel === 'function') {
+          return tryLogic(() => L.locationLabel(s, locationId),
+            !locationId || locationId === 'main' ? 'المخزن الرئيسي' : 'مخزن موقع');
+        }
+        return !locationId || locationId === 'main'
+          ? 'المخزن الرئيسي' : 'مخزن موقع «' + projectName(locationId) + '»';
+      };
+      const rows = arr(s.stockMoves).slice()
+        .sort((a, b) => str(a.date).localeCompare(str(b.date)) ||
+          str(a.number).localeCompare(str(b.number)))
+        .map((mv) => {
+          const mat = materialById.get(mv.materialId) || {};
+          return [
+            dateOnly(mv.date), str(mv.number), labelOf(STOCK_KIND_LABELS, mv.kind),
+            str(mat.name), str(mat.code), str(mat.unit),
+            locationLabel(mv.locationId), projectName(mv.projectId),
+            projectCodeById(mv.projectId), partyName(mv.supplierId),
+            numOr(mv.qty), money2(mv.unitPrice), money2(mv.amount),
+            str(mv.responsible), str(mv.notes)
+          ];
+        });
+      datasets.push(makeDataset('stockMoves', 'حركات المخازن', 'warehouse', columns, rows));
+    }
+
+    /* --- السندات (اختياري) --- */
+    if (opts.includeTransactions !== false) {
+      const columns = ['التاريخ', 'رقم الإذن', 'النوع', 'البيان', 'المسؤول',
+        'التصنيف', 'الجهات', 'المشاريع', 'الحسابات وطرق الدفع',
+        'إجمالي المبلغ (جنيه)', 'الحالة'];
+      const rows = arr(s.transactions).slice()
+        .sort((a, b) => str(a.date).localeCompare(str(b.date)) ||
+          str(a.voucherNo).localeCompare(str(b.voucherNo)))
+        .map((tx) => {
+          const allocs = arr(tx.allocations);
+          const lines = arr(tx.lines);
+          const totalLines = tx.kind === 'transfer'
+            ? lines.filter(l => l.dir !== 'in') : lines;
+          return [
+            dateOnly(tx.date), str(tx.voucherNo), labelOf(TX_KIND_LABELS, tx.kind),
+            str(tx.description), str(tx.responsible), str(tx.category),
+            [...new Set(allocs.map(al => partyName(al.partyId)).filter(Boolean))].join('، '),
+            [...new Set(allocs.map(al => projectName(al.projectId)).filter(Boolean))].join('، '),
+            lines.map(l => {
+              const acc = accountById.get(l.accountId);
+              return (acc ? acc.name : l.accountId) + (l.method ? ' (' + l.method + ')' : '');
+            }).join('، '),
+            money2(totalLines.reduce((sum, l) => sum + numOr(l.amount), 0)),
+            tx.cancelled ? 'ملغي' : 'ساري'
+          ];
+        });
+      datasets.push(makeDataset('transactions', 'السندات', 'vouchers', columns, rows));
+    }
+
+    if (Array.isArray(opts.only) && opts.only.length) {
+      const wanted = new Set(opts.only);
+      return datasets.filter(d => wanted.has(d.id));
+    }
+    return datasets;
+  }
+
+  /* ================= كشف حساب كـdataset ================= */
+
+  const STATEMENT_KIND_LABELS = Object.assign({}, TX_KIND_LABELS, BILLING_KIND_LABELS, {
+    retention: 'احتجاز ضمان', advance: 'سلفة / عهدة',
+    advance_settlement: 'تسوية سلفة / عهدة',
+    stock_issue: 'صرف مواد من المخزن', stock_return: 'مرتجع مواد للمخزن'
+  });
+
+  /* بديل مبسط لكشف جهة/مشروع لو Logic مش متاح (نفس اتجاهات statementFor:
+   * مستخلص عميل وارد، مستحق غيره منصرف، قبض منصرف، صرف وارد،
+   * احتجاز بسطر مستقل، سلف وارد وتسويتها منصرف، مواد المشروع منصرف/وارد) */
+  function fallbackStatement(state, type, id) {
+    const s = state || {};
+    const partyById = byIdMap(arr(s.parties));
+    const projectById = byIdMap(arr(s.projects));
+    const materialById = byIdMap(arr(s.materials));
+    let opening = 0;
+    if (type === 'party') {
+      const p = partyById.get(id);
+      if (p) opening = (p.kind === 'client' || p.kind === 'employee' || p.kind === 'worker')
+        ? numOr(p.openingBalance) : -numOr(p.openingBalance);
+    }
+    const ref = (projectId, partyId) => ({
+      projectId: projectId || null,
+      projectName: projectId ? (projectById.get(projectId) || {}).name || '' : '',
+      projectCode: projectId && projectById.get(projectId)
+        ? projectCodeFallback(s, projectById.get(projectId)) : '',
+      partyId: partyId || null,
+      partyName: partyId ? (partyById.get(partyId) || {}).name || '' : '',
+      partyCode: partyId ? (partyById.get(partyId) || {}).code || '' : ''
+    });
+    const rows = [];
+    for (const b of arr(s.billings)) {
+      const match = type === 'project' ? b.projectId === id : b.partyId === id;
+      if (!match || b.status === 'rejected') continue;
+      const net = money2(b.net != null ? b.net : b.gross);
+      rows.push(Object.assign({
+        date: b.date, voucherNo: b.number || '', kind: b.kind,
+        description: b.description || labelOf(BILLING_KIND_LABELS, b.kind),
+        responsible: '', category: '',
+        in: b.kind === 'client_cert' ? net : 0,
+        out: b.kind === 'client_cert' ? 0 : net
+      }, ref(b.projectId, b.partyId)));
+      const ret = money2(b.retention);
+      if (ret > 0) {
+        rows.push(Object.assign({
+          date: b.date, voucherNo: b.number || '', kind: 'retention',
+          description: 'احتجاز ضمان', responsible: '', category: 'احتجازات',
+          in: b.kind === 'client_cert' ? ret : 0,
+          out: b.kind === 'client_cert' ? 0 : ret
+        }, ref(b.projectId, b.partyId)));
+      }
+    }
+    for (const tx of arr(s.transactions)) {
+      if (tx.cancelled) continue;
+      const groups = new Map();
+      for (const al of arr(tx.allocations)) {
+        let inn = 0;
+        let out = 0;
+        if (type === 'party') {
+          if (al.partyId !== id) continue;
+          if (tx.kind === 'receipt') out = numOr(al.amount);
+          else if (tx.kind === 'payment') inn = numOr(al.amount);
+          else continue;
+        } else {
+          if (al.projectId !== id) continue;
+          if (tx.kind === 'receipt') out = numOr(al.amount);
+          else if (tx.kind === 'payment' && al.partyId) inn = numOr(al.amount);
+          else continue;
+        }
+        const key = type === 'party' ? (al.projectId || '') : (al.partyId || '');
+        if (!groups.has(key)) {
+          groups.set(key, {
+            inn: 0, out: 0,
+            projectId: type === 'party' ? (al.projectId || null) : id,
+            partyId: type === 'party' ? id : (al.partyId || null)
+          });
+        }
+        const g = groups.get(key);
+        g.inn += inn;
+        g.out += out;
+      }
+      for (const g of groups.values()) {
+        rows.push(Object.assign({
+          date: tx.date, voucherNo: tx.voucherNo || '', kind: tx.kind,
+          description: tx.description || '', responsible: tx.responsible || '',
+          category: tx.category || '', in: money2(g.inn), out: money2(g.out)
+        }, ref(g.projectId, g.partyId)));
+      }
+    }
+    if (type === 'party') {
+      for (const adv of arr(s.advances)) {
+        if (adv.partyId !== id) continue;
+        rows.push(Object.assign({
+          date: adv.date, voucherNo: adv.voucherNo || '', kind: 'advance',
+          description: 'سلفة / عهدة أخدها' + (adv.purpose ? ' — ' + adv.purpose : ''),
+          responsible: '', category: 'سلف وعهد', in: money2(adv.amount), out: 0
+        }, ref(adv.projectId, adv.partyId)));
+        const settled = settledAmount(adv);
+        if (settled > 0) {
+          rows.push(Object.assign({
+            date: adv.settledDate || adv.date, voucherNo: adv.voucherNo || '',
+            kind: 'advance_settlement', description: 'تسوية سلفة / عهدة',
+            responsible: '', category: 'سلف وعهد', in: 0, out: money2(settled)
+          }, ref(adv.projectId, adv.partyId)));
+        }
+      }
+    }
+    if (type === 'project') {
+      for (const mv of arr(s.stockMoves)) {
+        if (mv.projectId !== id || (mv.kind !== 'issue' && mv.kind !== 'return')) continue;
+        const mat = materialById.get(mv.materialId) || {};
+        rows.push(Object.assign({
+          date: mv.date, voucherNo: mv.number || '', kind: 'stock_' + mv.kind,
+          description: (mv.kind === 'issue' ? 'صرف مواد من المخزن: ' : 'مرتجع مواد للمخزن: ') +
+            (mat.name || 'مواد'),
+          responsible: mv.responsible || '', category: 'مواد من المخزن',
+          in: mv.kind === 'return' ? money2(mv.amount) : 0,
+          out: mv.kind === 'issue' ? money2(mv.amount) : 0
+        }, ref(mv.projectId, mv.supplierId)));
+      }
+    }
+    rows.sort((a, b) => str(a.date).localeCompare(str(b.date)) ||
+      str(a.voucherNo).localeCompare(str(b.voucherNo)));
+    let bal = opening;
+    let totIn = 0;
+    let totOut = 0;
+    for (const r of rows) {
+      bal = money2(bal + numOr(r.in) - numOr(r.out));
+      totIn += numOr(r.in);
+      totOut += numOr(r.out);
+      r.balance = bal;
+    }
+    return {
+      opening: money2(opening), rows,
+      totalIn: money2(totIn), totalOut: money2(totOut),
+      net: money2(totIn - totOut), closing: bal
+    };
+  }
+
+  /**
+   * statementDataset(state, Logic, { type, id, title, projectFilter,
+   *   partyFilter, from, to, preset, today }) -> dataset واحد + meta
+   * type: 'party' | 'project' | 'account'.
+   * - حساب مالي: Logic.accountStatement بفترة وفلاتر مشروع/جهة
+   *   (projectFilter/partyFilter معرفات، '__none' غير مدعومة هنا لأن
+   *   accountStatement لا يعرفها — تُعامل كفلتر معرف عادي).
+   * - جهة/مشروع: Logic.statementFor ثم filterStatementByProject/Party
+   *   ('__none' = حركات من غير مشروع/جهة)، والفترة from/to أو preset
+   *   (Logic.statementPeriodRange) تُصفّي الصفوف مع بقاء الرصيد الجاري
+   *   هو الرصيد الرسمي كما في البرنامج.
+   * الصفوف تبدأ بسطر «رصيد أول الفترة» وتنتهي بسطر إجماليات/رصيد أخير،
+   * وmeta فيها { opening, totalIn, totalOut, net, closing, from, to,
+   * filtered } بأرقام الصفوف المعروضة (وclosing الرسمي للحساب/الكشف).
+   */
+  function statementDataset(state, Logic, options) {
+    const s = state || {};
+    const L = Logic || {};
+    const opts = options || {};
+    const type = opts.type;
+    const id = opts.id;
+    if (!['party', 'project', 'account'].includes(type)) {
+      throw new Error('نوع كشف غير معروف: ' + type);
+    }
+    let from = dateOnly(opts.from);
+    let to = dateOnly(opts.to);
+    if (!from && !to && opts.preset && typeof L.statementPeriodRange === 'function') {
+      const range = tryLogic(() => L.statementPeriodRange(opts.preset, opts.today), null);
+      if (range) { from = dateOnly(range.from); to = dateOnly(range.to); }
+    }
+    if (from && to && from > to) { const x = from; from = to; to = x; }
+
+    const partyById = byIdMap(arr(s.parties));
+    const projectById = byIdMap(arr(s.projects));
+    const accountById = byIdMap(arr(s.accounts));
+    const subjectName = type === 'party' ? (partyById.get(id) || {}).name
+      : type === 'project' ? (projectById.get(id) || {}).name
+        : (accountById.get(id) || {}).name;
+    const title = opts.title || ('كشف حساب ' + (subjectName || '')).trim();
+
+    if (type === 'account') {
+      let st = null;
+      if (typeof L.accountStatement === 'function') {
+        st = tryLogic(() => L.accountStatement(s, id, {
+          from, to,
+          projectId: opts.projectFilter || '',
+          partyId: opts.partyFilter || ''
+        }), null);
+      }
+      if (!st) {
+        // بديل: من حركات الحساب نفسها مع رصيد أول فترة
+        const acc = accountById.get(id) || {};
+        let bal = numOr(acc.openingBalance);
+        let opening = null;
+        let totIn = 0;
+        let totOut = 0;
+        const rows = [];
+        const txs = arr(s.transactions).filter(t => t && !t.cancelled).slice()
+          .sort((a, b) => str(a.date).localeCompare(str(b.date)) ||
+            str(a.voucherNo).localeCompare(str(b.voucherNo)));
+        for (const tx of txs) {
+          let inn = 0;
+          let out = 0;
+          const methods = [];
+          for (const line of arr(tx.lines)) {
+            if (line.accountId !== id) continue;
+            if (accountLineDirection(tx, line) === 'in') inn += numOr(line.amount);
+            else out += numOr(line.amount);
+            if (line.method && !methods.includes(line.method)) methods.push(line.method);
+          }
+          if (!inn && !out) continue;
+          const date = dateOnly(tx.date);
+          if (from && date < from) { bal = money2(bal + inn - out); continue; }
+          if (opening === null) opening = bal;
+          if (to && date > to) break;
+          bal = money2(bal + inn - out);
+          const allocs = arr(tx.allocations);
+          const partyIds = [...new Set(allocs.map(a => a.partyId).filter(Boolean))];
+          const projectIds = [...new Set(allocs.map(a => a.projectId).filter(Boolean))];
+          const show = (!opts.projectFilter || projectIds.includes(opts.projectFilter)) &&
+            (!opts.partyFilter || partyIds.includes(opts.partyFilter));
+          if (!show) continue;
+          totIn += inn;
+          totOut += out;
+          rows.push({
+            date: tx.date, voucherNo: tx.voucherNo || '', kind: tx.kind,
+            description: tx.description || '', responsible: tx.responsible || '',
+            category: tx.category || '', methods,
+            partyNames: partyIds.map(pid => (partyById.get(pid) || {}).name || '').filter(Boolean),
+            projectNames: projectIds.map(pid => (projectById.get(pid) || {}).name || '').filter(Boolean),
+            in: money2(inn), out: money2(out), balance: bal
+          });
+        }
+        if (opening === null) opening = bal;
+        st = {
+          opening: money2(opening), rows,
+          totalIn: money2(totIn), totalOut: money2(totOut),
+          net: money2(totIn - totOut), closing: bal,
+          filtered: !!(opts.projectFilter || opts.partyFilter)
+        };
+      }
+      const columns = ['التاريخ', 'رقم الإذن', 'النوع', 'البيان', 'الجهة', 'المشروع',
+        'طريقة الدفع', 'المسؤول', 'التصنيف', 'داخل (جنيه)', 'خارج (جنيه)', 'الرصيد (جنيه)'];
+      const rows = [['', '', '', 'رصيد أول الفترة', '', '', '', '', '', '', '', money2(st.opening)]];
+      for (const r of arr(st.rows)) {
+        rows.push([
+          dateOnly(r.date), str(r.voucherNo), labelOf(STATEMENT_KIND_LABELS, r.kind),
+          str(r.description), arr(r.partyNames).join('، '), arr(r.projectNames).join('، '),
+          arr(r.methods).join('، '), str(r.responsible), str(r.category),
+          money2(r.in), money2(r.out), money2(r.balance)
+        ]);
+      }
+      rows.push(['', '', '', 'إجمالي الفترة المعروضة / رصيد آخر الفترة', '', '', '', '', '',
+        money2(st.totalIn), money2(st.totalOut), money2(st.closing)]);
+      return makeDataset('statement-account-' + id, title, 'accounts', columns, rows, {
+        meta: {
+          type, id, from, to, filtered: !!st.filtered,
+          opening: money2(st.opening), totalIn: money2(st.totalIn),
+          totalOut: money2(st.totalOut), net: money2(st.net),
+          closing: money2(st.closing)
+        }
+      });
+    }
+
+    /* جهة / مشروع */
+    let st = null;
+    if (typeof L.statementFor === 'function') {
+      st = tryLogic(() => L.statementFor(s, { type, id }), null);
+    }
+    if (!st) st = fallbackStatement(s, type, id);
+
+    let shown = arr(st.rows);
+    let filtered = false;
+    if (type === 'party' && opts.projectFilter) {
+      filtered = true;
+      if (typeof L.filterStatementByProject === 'function') {
+        const f = tryLogic(() => L.filterStatementByProject(st, opts.projectFilter), null);
+        shown = f ? arr(f.rows) : shown.filter(r =>
+          opts.projectFilter === '__none' ? !r.projectId : r.projectId === opts.projectFilter);
+      } else {
+        shown = shown.filter(r =>
+          opts.projectFilter === '__none' ? !r.projectId : r.projectId === opts.projectFilter);
+      }
+    }
+    if (type === 'project' && opts.partyFilter) {
+      filtered = true;
+      if (typeof L.filterStatementByParty === 'function') {
+        const f = tryLogic(() => L.filterStatementByParty(st, opts.partyFilter), null);
+        shown = f ? arr(f.rows) : shown.filter(r =>
+          opts.partyFilter === '__none' ? !r.partyId : r.partyId === opts.partyFilter);
+      } else {
+        shown = shown.filter(r =>
+          opts.partyFilter === '__none' ? !r.partyId : r.partyId === opts.partyFilter);
+      }
+    }
+
+    /* رصيد أول الفترة من الصفوف قبل «من» (على الكشف الكامل قبل الفلترة
+     * الزمنية، والرصيد الجاري في الصفوف يفضل الرسمي) */
+    let periodOpening = money2(st.opening);
+    if (from) {
+      let bal = numOr(st.opening);
+      for (const r of arr(st.rows)) {
+        if (dateOnly(r.date) < from) bal = money2(bal + numOr(r.in) - numOr(r.out));
+      }
+      periodOpening = bal;
+    }
+    if (from || to) {
+      filtered = true;
+      shown = shown.filter(r => {
+        const d = dateOnly(r.date);
+        return (!from || d >= from) && (!to || d <= to);
+      });
+    }
+    const totalIn = money2(shown.reduce((sum, r) => sum + numOr(r.in), 0));
+    const totalOut = money2(shown.reduce((sum, r) => sum + numOr(r.out), 0));
+
+    const columns = ['التاريخ', 'الرقم / رقم الإذن', 'النوع', 'البيان',
+      'المشروع', 'كود المشروع', 'الجهة', 'كود الجهة',
+      'داخل (جنيه)', 'خارج (جنيه)', 'الرصيد (جنيه)', 'المسؤول', 'التصنيف'];
+    const rows = [['', '', '', 'رصيد أول الفترة', '', '', '', '', '', '', periodOpening, '', '']];
+    for (const r of shown) {
+      rows.push([
+        dateOnly(r.date), str(r.voucherNo), labelOf(STATEMENT_KIND_LABELS, r.kind),
+        str(r.description), str(r.projectName), str(r.projectCode),
+        str(r.partyName), str(r.partyCode),
+        money2(r.in), money2(r.out), money2(r.balance),
+        str(r.responsible), str(r.category)
+      ]);
+    }
+    rows.push(['', '', '', 'إجمالي المعروض / الرصيد الرسمي الأخير', '', '', '', '',
+      totalIn, totalOut, money2(st.closing), '', '']);
+    const statementSection = type === 'project' ? 'projects'
+      : ({ client: 'clients', supplier: 'suppliers', contractor: 'contractors',
+          employee: 'employees', worker: 'workers' })[(partyById.get(id) || {}).kind] || 'clients';
+    return makeDataset('statement-' + type + '-' + id, title, statementSection, columns, rows, {
+      meta: {
+        type, id, from, to, filtered,
+        opening: periodOpening, totalIn, totalOut,
+        net: money2(totalIn - totalOut), closing: money2(st.closing)
+      }
+    });
+  }
+
+  /* ================= أسماء ملفات آمنة ================= */
+
+  /**
+   * safeFilenamePart(s, fallback?): جزء اسم ملف آمن — يحذف رموز
+   * Windows الممنوعة والمسارات، ويحوّل المسافات لشرطات، ويقص 60 حرفًا.
+   * الحروف العربية تبقى كما هي.
+   */
+  function safeFilenamePart(s, fallback) {
+    let out = str(s)
+      .replace(/[<>:\"\/\\|?*\u0000-\u001F]/g, ' ')
+      .replace(/[^\p{L}\p{N}._-]+/gu, '-')
+      .replace(/-+/g, '-')
+      .replace(/^[-._]+|[-._]+$/g, '');
+    if (out.length > 60) out = out.slice(0, 60).replace(/[-._]+$/, '');
+    return out || fallback || 'export';
+  }
+
+  /** datedFilename(base, ext, date?) -> «الاسم-2026-12-18.xlsx» */
+  function datedFilename(base, ext, date) {
+    const cleanExt = str(ext).replace(/^\.+/, '').replace(/[^\p{L}\p{N}]/gu, '') || 'xlsx';
+    const day = localDateStr(date) || localDateStr(new Date());
+    return safeFilenamePart(base) + '-' + day + '.' + cleanExt;
+  }
+  const exportFilename = datedFilename;
+
+  return {
+    // ZIP
+    crc32, zipStore, unzipStore, unzip,
+    // XLSX
+    makeXlsx, parseXlsx, sanitizeSheetName,
+    // CSV
+    makeCsv, parseCsv,
+    // تطبيع وتحويل
+    normalizeHeader, normalizeName, normalizePhone,
+    parseNumber, parseBoolean,
+    // استيراد الجهات
+    IMPORT_TYPES, templateRows, templateSheet, planPartyImport,
+    // تصدير
+    exportDatasets, statementDataset, datasetToSheet, datasetsToSheets,
+    // أسماء ملفات
+    safeFilenamePart, datedFilename, exportFilename
+  };
+});

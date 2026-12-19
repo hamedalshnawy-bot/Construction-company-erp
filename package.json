@@ -1,0 +1,65 @@
+{
+  "author": "Construction ERP",
+  "build": {
+    "appId": "com.construction.erp",
+    "asar": true,
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "nsis": {
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "installerLanguages": [
+        "en_US"
+      ],
+      "language": "1033",
+      "oneClick": false,
+      "perMachine": false,
+      "shortcutName": "Construction ERP",
+      "warningsAsErrors": false
+    },
+    "productName": "Construction ERP",
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [
+        {
+          "arch": [
+            "x64"
+          ],
+          "target": "nsis"
+        }
+      ]
+    },
+    "npmRebuild": false,
+    "directories": {
+      "output": "release"
+    }
+  },
+  "description": "Construction company management and accounting - single PC, offline, local SQLite",
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "license": "UNLICENSED",
+  "main": "src/main/main.js",
+  "name": "construction-erp",
+  "private": true,
+  "scripts": {
+    "restore-assets": "node scripts/restore-assets.js",
+    "prestart": "node scripts/restore-assets.js",
+    "pretest": "node scripts/restore-assets.js",
+    "predist": "node scripts/restore-assets.js",
+    "predist:dir": "node scripts/restore-assets.js",
+    "dist": "electron-builder --win nsis",
+    "dist:dir": "electron-builder --win dir",
+    "start": "electron .",
+    "test": "node --test tests/*.test.js"
+  },
+  "version": "21.0.0",
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}
