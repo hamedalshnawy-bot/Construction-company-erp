@@ -11,7 +11,7 @@
   var TABLES = ['accounts', 'parties', 'projects', 'transactions', 'checks',
     'billings', 'budgets', 'advances', 'guarantees', 'recurring', 'labor', 'cashCounts',
     'boqItems', 'changeOrders', 'retentionReleases',
-    'attachments', 'auditLog', 'openingEntries',
+    'attachments', 'auditLog', 'openingEntries', 'chartAccounts', 'manualEntries',
     'materials', 'stockMoves', 'purchaseRequests', 'quotations',
     'purchaseOrders', 'goodsReceipts'];
 
@@ -117,6 +117,9 @@
       closedThrough: store.settings.closedThrough || '',
       backupSchedule: store.settings.backupSchedule || { mode: 'off', folder: '' },
       lastBackupAt: store.settings.lastBackupAt || '',
+      lastScheduledBackupAt: store.settings.lastScheduledBackupAt || '',
+      lastScheduledBackupPath: store.settings.lastScheduledBackupPath || '',
+      lastScheduledBackupError: store.settings.lastScheduledBackupError || '',
       fxRates: store.settings.fxRates || {},
       uiZoom: Logic.normalizeUiZoom(store.settings.uiZoom),
       uiFont: Logic.normalizeUiFont(store.settings.uiFont),
@@ -182,7 +185,9 @@
       saveLabor:'labor', saveMaterial:'materials',
       saveStockMove:'stockMoves', savePurchaseRequest:'purchaseRequests',
       saveQuotation:'quotations', createPurchaseOrder:'purchaseOrders',
-      saveGoodsReceipt:'goodsReceipts', saveOpeningEntry:'openingEntries' };
+      saveGoodsReceipt:'goodsReceipts', saveOpeningEntry:'openingEntries',
+      saveChartAccount:'chartAccounts', saveManualEntry:'manualEntries',
+      saveCashCount:'cashCounts', savePurchaseOrder:'purchaseOrders' };
     var table = map[action];
     return !!(table && store[table] && store[table].some(function (x) { return x.id === id; }));
   }
@@ -201,7 +206,25 @@
       if (keys.length && keys.every(function (k) { return personal.includes(k); })) return null;
     }
     if (action === 'runScheduledBackup') return null;
-    if (action === 'openAttachment') return Logic.permissionError(user, 'reports', 'view');
+    if (action === 'openAttachment' || action === 'deleteAttachment') {
+      var meta = (store.attachments || []).find(function (x) {
+        return x.id === (data && data.id); });
+      if (meta) {
+        data.entityType = meta.entityType;
+        if (meta.entityType === 'party') {
+          var party = store.parties.find(function (x) { return x.id === meta.entityId; });
+          data.entityKind = party && party.kind;
+        }
+        if (action === 'openAttachment')
+          return Logic.permissionError(user,
+            Logic.attachmentSection(meta.entityType, data.entityKind), 'view');
+      }
+    }
+    if (action === 'addAttachment' && data && data.entityType === 'party' &&
+        !data.entityKind) {
+      var party2 = store.parties.find(function (x) { return x.id === data.entityId; });
+      data.entityKind = party2 && party2.kind;
+    }
     var req = Logic.actionPermissions(action, data, actionRecordExists(action, data));
     if (!req) return null;
     if (req.adminOnly) return 'العملية دي للمدير الرئيسي بس';
@@ -541,8 +564,26 @@
   function saveStockMove(data) {
     data = data || {};
     const state = getState();
-    const raw = Object.assign({}, data);
+    const existing = data.id ? store.stockMoves.find(x => x.id === data.id) : null;
+    if (existing && existing.receiptId)
+      return { ok: false, error: 'الحركة دي جزء من إذن استلام مواد — عدّل إذن الاستلام نفسه من «كل الحركات» عشان المخزن ومستحق المورد يفضلوا مترابطين' };
+    if (existing && state.stockMoves.some(x => x.id !== existing.id &&
+        x.materialId === existing.materialId &&
+        String(x.date || '') > String(existing.date || '')))
+      return { ok: false, error: 'في حركات مخزن أحدث لنفس الصنف مبنية على رصيده ومتوسط تكلفته — عدّل أو احذف الأحدث الأول بالترتيب' };
+    if (existing && existing.billingId) {
+      const bil = Logic.byId(state.billings, existing.billingId);
+      if (bil && Logic.billingPaid(state, bil) > 0.005)
+        return { ok: false, error: 'وارد المخزن ده اتدفع منه للمورد — إلغِ سند الدفع الأول وبعدين عدّل الوارد' };
+    }
+    const raw = Object.assign({}, existing || {}, data);
     if (!raw.id) raw.id = uid();
+    if (existing) {
+      raw.number = existing.number;
+      raw.billingId = existing.billingId || raw.billingId || null;
+      raw.receiptId = existing.receiptId || null;
+      raw.orderId = existing.orderId || null;
+    }
     if (raw.kind === 'in' && raw.supplierId && !raw.billingId)
       raw.billingId = uid();
     if (!raw.number) {
@@ -550,16 +591,22 @@
         : raw.kind === 'issue' ? 'صرف مخزن' : 'مرتجع مخزن';
       raw.number = Logic.nextDocNo(state, 'stockMoves', prefix);
     }
-    const prepared = Logic.prepareStockMove(state, raw);
+    const stateWithout = existing ? Object.assign({}, state, {
+      stockMoves: state.stockMoves.filter(x => x.id !== existing.id),
+      billings: state.billings.filter(x => x.id !== existing.billingId)
+    }) : state;
+    const prepared = Logic.prepareStockMove(stateWithout, raw);
     if (prepared.error) return { ok: false, error: prepared.error };
     const mv = prepared.move;
-        saveItem('stockMoves', mv);
-      if (prepared.billing) {
-        prepared.billing.number = mv.number;
-        saveItem('billings', prepared.billing);
-      }
+    saveItem('stockMoves', mv);
+    if (prepared.billing) {
+      prepared.billing.number = mv.number;
+      saveItem('billings', prepared.billing);
+    } else if (existing && existing.billingId) {
+      store.billings = store.billings.filter(x => x.id !== existing.billingId);
+    }
     const mat = Logic.byId(getState().materials, mv.materialId);
-    audit('create', 'stockMove', mv.id,
+    audit(existing ? 'update' : 'create', 'stockMove', mv.id,
       (Logic.STOCK_KIND[mv.kind] || mv.kind) + ' ' + mv.number + ' — ' +
       ((mat && mat.name) || '') + ' ' + mv.qty + ' ' + ((mat && mat.unit) || '') +
       ' — ' + Logic.fmt(mv.amount) + ' جنيه',
@@ -679,21 +726,40 @@
   /* إذن استلام: وارد مخزن + مستحق مورد في نفس الـtransaction */
   function saveGoodsReceipt(data) {
     data = data || {};
-    const receiptId = uid();
-    const billingId = uid();
-    const number = Logic.nextDocNo(getState(), 'goodsReceipts', 'إذن استلام');
-    const prepared = Logic.prepareGoodsReceipt(getState(), Object.assign({}, data, {
+    const existing = data.id
+      ? store.goodsReceipts.find(x => x.id === data.id) : null;
+    if (data.id && !existing) return { ok: false, error: 'إذن الاستلام مش موجود' };
+    const state = getState();
+    if (existing) {
+      const guard = Logic.movementDeleteError(state, 'goodsReceipt', existing.id);
+      if (guard) return { ok: false, error: guard.replace('احذف', 'عدّل') };
+    }
+    const receiptId = existing ? existing.id : uid();
+    const billingId = existing ? existing.billingId : uid();
+    const number = existing ? existing.number
+      : Logic.nextDocNo(state, 'goodsReceipts', 'إذن استلام');
+    const oldMoves = existing
+      ? state.stockMoves.filter(m => m.receiptId === existing.id) : [];
+    const stateWithout = existing ? Object.assign({}, state, {
+      goodsReceipts: state.goodsReceipts.filter(x => x.id !== existing.id),
+      stockMoves: state.stockMoves.filter(m => m.receiptId !== existing.id),
+      billings: state.billings.filter(x => x.id !== existing.billingId)
+    }) : state;
+    const prepared = Logic.prepareGoodsReceipt(stateWithout, Object.assign({}, data, {
       id: receiptId, billingId, number,
-      moveIds: (data.lines || []).map(() => uid())
+      moveIds: (data.lines || []).map((l, i) =>
+        (oldMoves[i] && oldMoves[i].id) || uid())
     }));
     if (prepared.error) return { ok: false, error: prepared.error };
     prepared.receipt.number = number;
     prepared.billing.number = number;
-        saveItem('goodsReceipts', prepared.receipt);
-      for (const mv of prepared.moves) saveItem('stockMoves', mv);
-      saveItem('billings', prepared.billing);
+    if (existing)
+      store.stockMoves = store.stockMoves.filter(m => m.receiptId !== existing.id);
+    saveItem('goodsReceipts', prepared.receipt);
+    for (const mv of prepared.moves) saveItem('stockMoves', mv);
+    saveItem('billings', prepared.billing);
     const sup = Logic.byId(getState().parties, prepared.receipt.supplierId);
-    audit('create', 'goodsReceipt', receiptId,
+    audit(existing ? 'update' : 'create', 'goodsReceipt', receiptId,
       number + ' — ' + ((sup && sup.name) || '') + ' — ' +
       Logic.fmt(prepared.receipt.total) + ' جنيه',
       Logic.locationLabel(getState(), prepared.receipt.locationId) +
@@ -702,13 +768,152 @@
     return { ok: true, state: getState(), id: receiptId, number };
   }
 
+
+  /* ---------- v24: حذف/إلغاء موحد من «كل الحركات» (نفس db.js) ---------- */
+  function deleteMovement(data) {
+    data = data || {};
+    var type = data.type, id = data.id;
+    var state0 = getState();
+    var section = Logic.movementSectionOf(type);
+    if (type === 'transaction') {
+      var tx0 = (state0.transactions || []).find(function (x) { return x.id === id; });
+      if (tx0 && (tx0.kind === 'owner_in' || tx0.kind === 'owner_out')) section = 'owner';
+    }
+    var perr = Logic.permissionError(
+      state0.settings && state0.settings.currentUser, section, 'delete');
+    if (perr) return { ok: false, error: perr };
+    var err = Logic.movementDeleteError(state0, type, id);
+    if (err) return { ok: false, error: err };
+    if (type === 'transaction')
+      return cancelVoucher(id, { reason: data.reason || 'حذف من كل الحركات' });
+    if (type === 'budget') return deleteBudget(id);
+    if (type === 'boqItem') return deleteBoqItem(id);
+    if (type === 'changeOrder') return deleteChangeOrder(id);
+    if (type === 'openingEntry') return deleteOpeningEntry(id);
+    if (type === 'manualEntry') return deleteManualEntry(id);
+    if (type === 'purchaseOrder') return cancelPurchaseOrder({ id: id });
+    var tableByType = {
+      advance: 'advances', labor: 'labor', guarantee: 'guarantees',
+      recurring: 'recurring', check: 'checks', billing: 'billings',
+      stockMove: 'stockMoves', purchaseRequest: 'purchaseRequests',
+      quotation: 'quotations', goodsReceipt: 'goodsReceipts',
+      cashCount: 'cashCounts', retentionRelease: 'retentionReleases'
+    };
+    var entityByType = {
+      advance: 'advance', labor: 'labor', guarantee: 'guarantee',
+      recurring: 'recurring', check: 'check', billing: 'billing',
+      stockMove: 'stockMove', purchaseRequest: 'purchaseRequest',
+      quotation: 'quotation', goodsReceipt: 'goodsReceipt',
+      cashCount: 'cashCount', retentionRelease: 'retentionRelease'
+    };
+    var label = 'حركة';
+    if (type === 'advanceSettlement') {
+      var adv = store.advances.find(function (x) { return x.id === id; });
+      label = 'تسوية سلفة ' + (adv.voucherNo || '');
+      adv.settled = 0;
+      adv.settledDate = '';
+      saveItem('advances', adv);
+    } else if (type === 'retentionRelease') {
+      var rel = store.retentionReleases.find(function (x) { return x.id === id; });
+      label = 'استرداد احتجاز ' + (rel.voucherNo || '');
+      var tx = rel.txId
+        ? store.transactions.find(function (x) { return x.id === rel.txId; }) : null;
+      if (tx && !tx.cancelled) {
+        var r = cancelVoucher(tx.id,
+          { reason: data.reason || 'إلغاء استرداد احتجاز من كل الحركات' });
+        if (r.ok === false) return r;
+      }
+      store.retentionReleases = store.retentionReleases
+        .filter(function (x) { return x.id !== id; });
+    } else {
+      var table = tableByType[type];
+      var item = (store[table] || []).find(function (x) { return x.id === id; }) || {};
+      label = item.name || item.number || item.voucherNo || item.description ||
+        item.purpose || item.checkNo || type;
+      if (type === 'stockMove' && item.billingId)
+        store.billings = store.billings.filter(function (x) { return x.id !== item.billingId; });
+      if (type === 'goodsReceipt') {
+        store.stockMoves = store.stockMoves
+          .filter(function (x) { return x.receiptId !== id; });
+        if (item.billingId)
+          store.billings = store.billings
+            .filter(function (x) { return x.id !== item.billingId; });
+      }
+      store[table] = store[table].filter(function (x) { return x.id !== id; });
+    }
+    audit(type === 'advanceSettlement' ? 'cancel' : 'delete',
+      entityByType[type] || (type === 'advanceSettlement' ? 'advance' : 'transaction'),
+      id, label, data.reason ? 'سبب الحذف: ' + data.reason : 'حذف من كل الحركات');
+    persist();
+    return { ok: true, state: getState() };
+  }
+  function updateRetentionRelease(data) {
+    data = data || {};
+    var existing = store.retentionReleases
+      .find(function (x) { return x.id === data.id; });
+    if (!existing) return { ok: false, error: 'استرداد الاحتجاز مش موجود' };
+    var tx = existing.txId
+      ? store.transactions.find(function (x) { return x.id === existing.txId; }) : null;
+    if (!tx || tx.cancelled)
+      return { ok: false, error: 'سند الاسترداد ملغي أو مش موجود — سجّل استردادًا جديدًا بدل تعديل الملغي' };
+    var perr = periodError(data.date, 'تعديل استرداد احتجاز') ||
+      periodError(existing.date, 'تعديل استرداد احتجاز');
+    if (perr) return { ok: false, error: perr };
+    var state = getState();
+    var stateWithout = Object.assign({}, state, {
+      retentionReleases: state.retentionReleases
+        .filter(function (x) { return x.id !== existing.id; }),
+      transactions: state.transactions.map(function (x) {
+        return x.id === tx.id ? Object.assign({}, x, { cancelled: true }) : x;
+      })
+    });
+    var built = Logic.buildRetentionRelease(stateWithout,
+      Object.assign({}, data, { id: existing.id }));
+    if (built.error) return { ok: false, error: built.error };
+    built.tx.id = tx.id;
+    built.tx.voucherNo = tx.voucherNo;
+    built.release.txId = tx.id;
+    built.release.voucherNo = tx.voucherNo;
+    var r = saveVoucher(built.tx, { skipAudit: true });
+    if (r.ok === false) return r;
+    saveItem('retentionReleases', built.release);
+    audit('update', 'retentionRelease', existing.id,
+      'استرداد احتجاز — ' + Logic.fmt(built.release.amount) +
+      ' جنيه — سند ' + tx.voucherNo, 'بتاريخ ' + built.release.date);
+    persist();
+    return { ok: true, state: getState(), voucherNo: tx.voucherNo, txId: tx.id };
+  }
+  function savePurchaseOrder(data) {
+    data = data || {};
+    var existing = store.purchaseOrders
+      .find(function (x) { return x.id === data.id; });
+    if (!existing) return { ok: false, error: 'أمر التوريد مش موجود' };
+    if (!Logic.isDateStr(String(data.date || '').slice(0, 10)))
+      return { ok: false, error: 'اكتب تاريخ صحيح لأمر التوريد' };
+    if (data.expectedDate &&
+        !Logic.isDateStr(String(data.expectedDate).slice(0, 10)))
+      return { ok: false, error: 'تاريخ التوريد المتوقع مش صحيح' };
+    var item = Object.assign({}, existing, {
+      date: String(data.date).slice(0, 10),
+      expectedDate: data.expectedDate ? String(data.expectedDate).slice(0, 10) : null,
+      note: String(data.note || '').trim()
+    });
+    saveItem('purchaseOrders', item);
+    audit('update', 'purchaseOrder', item.id,
+      (item.number || 'أمر توريد') + ' — ' + Logic.fmt(item.total) + ' جنيه',
+      'تعديل تاريخ/ملحوظة من كل الحركات');
+    persist();
+    return { ok: true, state: getState(), id: item.id, number: item.number };
+  }
+
   /* ---------- المرحلة 3 (v13): مرفقات وإقفال وقيود افتتاحية ---------- */
   function addAttachment(data) {
     data = data || {};
     if (!Logic.ATTACHMENT_ENTITY_TYPES.includes(data.entityType))
-      return { ok: false, error: 'المرفق لازم يتربط بمشروع أو مستخلص أو سند' };
-    var table = data.entityType === 'project' ? 'projects'
-      : data.entityType === 'billing' ? 'billings' : 'transactions';
+      return { ok: false, error: 'المرفق لازم يتربط بسجل معروف في البرنامج' };
+    var table = ({ project:'projects', billing:'billings', transaction:'transactions',
+      party:'parties', check:'checks', advance:'advances', guarantee:'guarantees',
+      goodsReceipt:'goodsReceipts', purchaseOrder:'purchaseOrders' })[data.entityType];
     if (!store[table].some(function (x) { return x.id === data.entityId; }))
       return { ok: false, error: 'السجل اللي هترفق عليه الملف مش موجود' };
     var b64 = String(data.dataBase64 || '');
@@ -787,7 +992,7 @@
     item = item || {};
     var existing = item.id
       ? store.openingEntries.find(function (x) { return x.id === item.id; }) : null;
-    var err = Logic.validateOpeningEntry(item);
+    var err = Logic.validateOpeningEntry(item, getState());
     if (err) return { ok: false, error: err };
     var perr = periodError(item.date, 'تسجيل قيد افتتاحي') ||
       (existing ? periodError(existing.date, 'تعديل قيد افتتاحي') : null);
@@ -817,6 +1022,76 @@
     store.openingEntries = store.openingEntries.filter(function (x) { return x.id !== id; });
     audit('opening_delete', 'openingEntry', id,
       'قيد افتتاحي ' + (item.voucherNo || '') + ' بتاريخ ' + item.date, '');
+    persist();
+    return { ok: true, state: getState() };
+  }
+
+  /* دليل حسابات قابل للتحرير + قيود يدوية (v23) */
+  function saveChartAccount(item) {
+    item = item || {};
+    var existing = store.chartAccounts.find(function (x) { return x.id === item.id; }) ||
+      store.chartAccounts.find(function (x) {
+        return String(x.code) === String(item.code || '').trim(); }) ||
+      (item.system ? { code: String(item.code).trim() } : null);
+    var err = Logic.validateChartAccount(getState(), item, existing);
+    if (err) return { ok: false, error: err };
+    var rec = { id: existing ? existing.id : (item.id || uid()),
+      code: String(item.code).trim(), name: String(item.name).trim(),
+      type: item.type, parentCode: String(item.parentCode || '').trim(),
+      notes: String(item.notes || '').trim(), active: item.active !== false };
+    saveItem('chartAccounts', rec);
+    audit('chart_save', 'chartAccount', rec.id,
+      'حساب دليل ' + rec.code + ' — ' + rec.name,
+      (existing ? 'تعديل' : 'إضافة') + (rec.active ? '' : ' — معطّل'));
+    persist();
+    return { ok: true, state: getState() };
+  }
+  function deleteChartAccount(code) {
+    var err = Logic.chartAccountDeleteError(getState(), code);
+    if (err) return { ok: false, error: err };
+    var item = store.chartAccounts.find(function (x) { return String(x.code) === String(code); });
+    store.chartAccounts = store.chartAccounts.filter(function (x) {
+      return String(x.code) !== String(code); });
+    audit('chart_delete', 'chartAccount', item ? item.id : null,
+      'حذف حساب دليل ' + code + (item ? ' — ' + item.name : ''), '');
+    persist();
+    return { ok: true, state: getState() };
+  }
+  function saveManualEntry(item) {
+    item = item || {};
+    var existing = item.id
+      ? store.manualEntries.find(function (x) { return x.id === item.id; }) : null;
+    var err = Logic.validateManualEntry(item, getState());
+    if (err) return { ok: false, error: err };
+    var perr = periodError(item.date, existing ? 'تعديل قيد يدوي' : 'تسجيل قيد يدوي') ||
+      (existing ? periodError(existing.date, 'تعديل قيد يدوي') : null);
+    if (perr) return { ok: false, error: perr };
+    if (!item.id) item.id = uid();
+    if (!item.voucherNo) {
+      var max = store.manualEntries.reduce(function (m, e) {
+        var n = parseInt(String(e.voucherNo || '').split('-').pop(), 10);
+        return Number.isFinite(n) ? Math.max(m, n) : m;
+      }, 0);
+      item.voucherNo = 'يدوي-' + String(max + 1).padStart(3, '0');
+    }
+    item.description = String(item.description || '').trim();
+    item.lines = item.lines.map(function (l) {
+      return { code: String(l.code), debit: Logic.money(l.debit), credit: Logic.money(l.credit) };
+    });
+    saveItem('manualEntries', item);
+    audit('manual_save', 'manualEntry', item.id,
+      'قيد يدوي ' + item.voucherNo + ' بتاريخ ' + item.date, item.description || '');
+    persist();
+    return { ok: true, state: getState() };
+  }
+  function deleteManualEntry(id) {
+    var item = store.manualEntries.find(function (x) { return x.id === id; });
+    if (!item) return { ok: false, error: 'القيد اليدوي مش موجود' };
+    var perr = periodError(item.date, 'حذف قيد يدوي');
+    if (perr) return { ok: false, error: perr };
+    store.manualEntries = store.manualEntries.filter(function (x) { return x.id !== id; });
+    audit('manual_delete', 'manualEntry', id,
+      'قيد يدوي ' + (item.voucherNo || '') + ' بتاريخ ' + item.date, '');
     persist();
     return { ok: true, state: getState() };
   }
@@ -885,8 +1160,13 @@
     if (!force && !Logic.scheduledBackupDue(settings, Logic.localDate()))
       return { ok: true, due: false };
     var done = safetyDownload('مجدولة');
-    if (!done) return { ok: false, error: 'ما قدرتش أنزّل النسخة المجدولة — اعمل نسخة يدوي من الإعدادات' };
+    if (!done) { store.settings.lastScheduledBackupError =
+      'ما قدرتش أنزّل النسخة المجدولة — اعمل نسخة يدوي من الإعدادات'; persist();
+      return { ok: false, error: store.settings.lastScheduledBackupError }; }
     store.settings.lastBackupAt = new Date().toISOString();
+    store.settings.lastScheduledBackupAt = store.settings.lastBackupAt;
+    store.settings.lastScheduledBackupPath = 'ملف متنزّل في مجلد التنزيلات';
+    store.settings.lastScheduledBackupError = '';
     audit('backup', 'backup', null, 'نسخة احتياطية مجدولة (تنزيل ملف)', '');
     persist();
     return { ok: true, due: true, state: getState() };
@@ -997,6 +1277,9 @@
       if (st.uiLang != null) store.settings.uiLang = Logic.normalizeUiLang(st.uiLang);
       if (st.deliveryAlertDays != null) store.settings.deliveryAlertDays = Logic.normalizeDeliveryAlertDays(st.deliveryAlertDays);
       store.settings.lastBackupAt = st.lastBackupAt || '';
+      store.settings.lastScheduledBackupAt = st.lastScheduledBackupAt || '';
+      store.settings.lastScheduledBackupPath = st.lastScheduledBackupPath || '';
+      store.settings.lastScheduledBackupError = st.lastScheduledBackupError || '';
     }
     audit('import', 'backup', null, 'استرجاع نسخة احتياطية',
       'اتنزّلت نسخة أمان قبل الاسترجاع');
@@ -1012,7 +1295,7 @@
   function seedDemoInner() {
     var accounts = [
       { id: uid(), name: 'خزينة المكتب', type: 'cash', bankName: '', accountNo: '', currency: 'EGP', openingBalance: 250000, responsible: 'أمين الخزينة', active: true },
-      { id: uid(), name: 'بنك مصر', type: 'bank', bankName: 'بنك مصر', accountNo: '', currency: 'EGP', openingBalance: 1200000, responsible: 'المدير المالي', active: true },
+      { id: uid(), name: 'بنك مصر', type: 'bank', bankName: 'بنك مصر', accountNo: '1150001000006750', currency: 'EGP', openingBalance: 1200000, responsible: 'المدير المالي', active: true },
       { id: uid(), name: 'البنك التجاري الدولي', type: 'bank', bankName: 'CIB', accountNo: '', currency: 'EGP', openingBalance: 300000, responsible: 'المدير المالي', active: true },
       { id: uid(), name: 'InstaPay الشركة', type: 'wallet', bankName: 'InstaPay', accountNo: '', currency: 'EGP', openingBalance: 45000, responsible: 'المحاسب', active: true },
       { id: uid(), name: 'فودافون كاش', type: 'wallet', bankName: 'Vodafone Cash', accountNo: '', currency: 'EGP', openingBalance: 18000, responsible: 'المحاسب', active: true }
@@ -1131,6 +1414,76 @@
     return { ok: true, state: getState(), report: plan,
       imported: items.length, backupName: 'نسخة أمان قبل الاستيراد (ملف متنزّل)' };
   }
+
+  function importBudgets(data) {
+    data = data || {};
+    if (!Array.isArray(data.rows) || !data.rows.length)
+      return { ok:false, error:'الملف مفيهوش صفوف للاستيراد' };
+    if (data.rows.length > 10001)
+      return { ok:false, error:'الملف كبير قوي — الحد الأقصى 10,000 صف في المرة الواحدة' };
+    if (typeof DataTransfer === 'undefined' || !DataTransfer.planBudgetImport)
+      return { ok:false, error:'وحدة الاستيراد مش متاحة في الصفحة دي' };
+    var duplicateMode = data.duplicateMode === 'update' ? 'update' : 'skip';
+    var plan = DataTransfer.planBudgetImport({ rows:data.rows, projects:store.projects,
+      existingBudgets:store.budgets, duplicateMode:duplicateMode, idFactory:uid });
+    var items = plan.itemsToSave || [];
+    if (!items.length) return { ok:true, state:getState(), report:plan, imported:0,
+      backupName:'', message:'مفيش صفوف جديدة اتحفظت — راجع المعاينة والأخطاء والتكرار' };
+    if (!safetyDownload('قبل-استيراد-بنود-الخطة'))
+      return { ok:false, error:'ما قدرتش أنزّل نسخة الأمان قبل الاستيراد — العملية وقفت عشان بياناتك ما تضيعش' };
+    for (var i=0;i<items.length;i++) {
+      var err = Logic.validateBudgetItem(getState(), items[i]);
+      if (err) return { ok:false, error:err };
+      saveItem('budgets', items[i]);
+    }
+    var sum = plan.summary || {};
+    audit('import','budget',null,
+      'استيراد بنود خطة من ملف' + (data.fileName ? ': ' + data.fileName : ''),
+      'جديد '+(sum.new||0)+'، تحديث '+(sum.updates||0)+'، تكرار متخطى '+
+      (sum.skipped||0)+'، أخطاء '+(sum.errors||0)+' — اتنزّلت نسخة أمان قبل الاستيراد');
+    persist();
+    return { ok:true, state:getState(), report:plan, imported:items.length,
+      backupName:'نسخة أمان قبل الاستيراد (ملف متنزّل)' };
+  }
+  function importChartAccounts(data) {
+    data = data || {};
+    if (!Array.isArray(data.rows) || !data.rows.length)
+      return { ok:false, error:'الملف مفيهوش صفوف للاستيراد' };
+    if (data.rows.length > 10001)
+      return { ok:false, error:'الملف كبير قوي — الحد الأقصى 10,000 صف في المرة الواحدة' };
+    if (typeof DataTransfer === 'undefined' || !DataTransfer.planChartImport)
+      return { ok:false, error:'وحدة الاستيراد مش متاحة في الصفحة دي' };
+    var duplicateMode = data.duplicateMode === 'update' ? 'update' : 'skip';
+    var plan = DataTransfer.planChartImport({ rows:data.rows,
+      existingChartAccounts:store.chartAccounts,
+      systemCodes:Logic.CHART.map(function(c){return c.code;}), duplicateMode:duplicateMode });
+    var items = plan.itemsToSave || [];
+    if (!items.length) return { ok:true, state:getState(), report:plan, imported:0,
+      backupName:'', message:'مفيش صفوف جديدة اتحفظت — راجع المعاينة والأخطاء والتكرار' };
+    if (!safetyDownload('قبل-استيراد-دليل-الحسابات'))
+      return { ok:false, error:'ما قدرتش أنزّل نسخة الأمان قبل الاستيراد — العملية وقفت عشان بياناتك ما تضيعش' };
+    for (var i=0;i<items.length;i++) {
+      var item = Object.assign({}, items[i], {
+        system: Logic.CHART.some(function(c){return c.code===String(items[i].code);}) });
+      var r = saveChartAccount(item);
+      if (r.ok === false) return r;
+    }
+    var sum = plan.summary || {};
+    audit('import','chartAccount',null,
+      'استيراد دليل حسابات من ملف' + (data.fileName ? ': ' + data.fileName : ''),
+      'جديد '+(sum.new||0)+'، تحديث '+(sum.updates||0)+'، تكرار متخطى '+
+      (sum.skipped||0)+'، أخطاء '+(sum.errors||0)+' — اتنزّلت نسخة أمان قبل الاستيراد');
+    persist();
+    return { ok:true, state:getState(), report:plan, imported:items.length,
+      backupName:'نسخة أمان قبل الاستيراد (ملف متنزّل)' };
+  }
+  function recordPrint(data) {
+    data = data || {};
+    audit('print', data.entityType || 'transaction', data.entityId || null,
+      'طباعة: ' + String(data.title || 'سند'), String(data.details || ''));
+    persist();
+    return { ok:true, state:getState() };
+  }
   function recordExport(data) {
     data = data || {};
     audit('export', 'data', null,
@@ -1247,9 +1600,17 @@
       }
       case 'saveVoucher': case 'saveTransfer': return Promise.resolve(saveVoucher(data.tx));
       case 'cancelVoucher': return Promise.resolve(cancelVoucher(data.id, { reason: data.reason }));
-      case 'saveAccount': auditSave('accounts', 'account', data.item || {},
-        (data.item && data.item.name) + ' (' +
-          Logic.currencyLabel(Logic.currencyCodeOf(data.item)) + ')'); break;
+      case 'deleteMovement': return Promise.resolve(deleteMovement(data));
+      case 'updateRetentionRelease': return Promise.resolve(updateRetentionRelease(data));
+      case 'savePurchaseOrder': return Promise.resolve(savePurchaseOrder(data));
+      case 'saveAccount': {
+        var accItem = Logic.normalizeAccount(data.item || {}, data.placeHint);
+        if (!String(accItem.name || '').trim())
+          return Promise.resolve({ ok: false, error: 'اكتب اسم الحساب' });
+        auditSave('accounts', 'account', accItem,
+          accItem.name + ' (' + Logic.currencyLabel(Logic.currencyCodeOf(accItem)) + ')');
+        break;
+      }
       case 'saveParty': {
         var pty = data.item || {};
         if (typeof Logic !== 'undefined' && Logic.mergeProtectedFields)
@@ -1407,7 +1768,8 @@
         if (s.backupSchedule) store.settings.backupSchedule = {
           mode: Logic.BACKUP_SCHEDULE_MODES.includes(s.backupSchedule.mode)
             ? s.backupSchedule.mode : 'off',
-          folder: String(s.backupSchedule.folder || '')
+          folder: String(s.backupSchedule.folder || ''),
+          keep: Logic.normalizeBackupKeep(s.backupSchedule.keep)
         };
         if (s.fxRates) store.settings.fxRates = s.fxRates;
         if (s.uiZoom != null) store.settings.uiZoom = Logic.normalizeUiZoom(s.uiZoom);
@@ -1440,6 +1802,10 @@
       case 'openPeriod': return openPeriod(data);
       case 'saveOpeningEntry': return Promise.resolve(saveOpeningEntry(data.item));
       case 'deleteOpeningEntry': return Promise.resolve(deleteOpeningEntry(data.id));
+      case 'saveChartAccount': return Promise.resolve(saveChartAccount(data.item));
+      case 'deleteChartAccount': return Promise.resolve(deleteChartAccount(data.code));
+      case 'saveManualEntry': return Promise.resolve(saveManualEntry(data.item));
+      case 'deleteManualEntry': return Promise.resolve(deleteManualEntry(data.id));
       case 'runScheduledBackup': return Promise.resolve(runScheduledBackupIfDue(!!data.force));
       case 'chooseBackupFolder': return Promise.resolve({ ok: false,
         error: 'نسخة المتصفح ما تقدرش تختار مجلد — النسخة المجدولة بتنزل كملف في مجلد التنزيلات' });
@@ -1463,6 +1829,9 @@
         });
       case 'importBackup': return Promise.resolve(importBackup(data.json, data.password));
       case 'importParties': return Promise.resolve(importParties(data));
+      case 'importBudgets': return Promise.resolve(importBudgets(data));
+      case 'importChartAccounts': return Promise.resolve(importChartAccounts(data));
+      case 'recordPrint': return Promise.resolve(recordPrint(data));
       case 'recordExport': return Promise.resolve(recordExport(data));
       case 'manualBackup': {
         var done = safetyDownload('يدوي');

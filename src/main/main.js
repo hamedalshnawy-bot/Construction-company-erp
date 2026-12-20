@@ -24,6 +24,9 @@ process.on('uncaughtException', (err) => logError('uncaughtException', err));
 process.on('unhandledRejection', (err) => logError('unhandledRejection', err));
 
 function createWindow() {
+  let allowClose = false;
+  let closePromptPending = false;
+  let closePromptTimer = null;
   const win = new BrowserWindow({
     width: 1400, height: 900, minWidth: 1024, minHeight: 640,
     title: 'Construction ERP - إدارة شركات المقاولات',
@@ -45,6 +48,71 @@ function createWindow() {
   win.webContents.on('did-fail-load', (_e, code, desc) => logError('did-fail-load', code + ' ' + desc));
   win.loadFile(path.join(__dirname, '../renderer/index.html'))
     .catch((err) => logError('loadFile', err));
+
+  /* v25: قبل الإغلاق من زر X العلوي (أو Alt+F4) نسأل دائمًا:
+   * «هل تريد الحفظ؟» — حفظ وإغلاق / إغلاق بدون حفظ / إلغاء.
+   * الواجهة هي التي تحفظ النموذج الحالي فعلًا، ثم تؤكد الإغلاق.
+   * لو الواجهة لم ترد (تجميد/خطأ تحميل) تظهر رسالة ويندوز أصلية
+   * بنفس الاختيارات، واختيار الحفظ فيها لا يقفل لأن الحفظ من
+   * الواجهة غير مضمون وقتها. */
+  win.on('close', (event) => {
+    if (allowClose) return;
+    event.preventDefault();
+    if (closePromptPending) {
+      if (win.isMinimized()) win.restore();
+      win.focus();
+      return;
+    }
+    closePromptPending = true;
+    let acknowledged = false;
+    const finishPrompt = () => {
+      closePromptPending = false;
+      if (closePromptTimer) clearTimeout(closePromptTimer);
+      closePromptTimer = null;
+    };
+    win.__erpClosePrompt = {
+      acknowledge: () => { acknowledged = true; },
+      cancel: finishPrompt,
+      confirm: () => {
+        finishPrompt();
+        allowClose = true;
+        win.close();
+      }
+    };
+    try { win.webContents.send('app:close-request'); } catch (e) {}
+    closePromptTimer = setTimeout(async () => {
+      if (acknowledged || win.isDestroyed()) return;
+      try {
+        const r = await dialog.showMessageBox(win, {
+          type: 'question',
+          title: 'هل تريد الحفظ؟',
+          message: 'هل تريد الحفظ؟',
+          detail: 'الواجهة لم ترد على طلب الإغلاق، فالحفظ التلقائي للمدخلات الحالية غير مضمون.',
+          buttons: ['حفظ وإغلاق', 'إغلاق بدون حفظ', 'إلغاء'],
+          defaultId: 2,
+          cancelId: 2,
+          noLink: true
+        });
+        if (r.response === 1) {
+          finishPrompt();
+          allowClose = true;
+          win.close();
+        } else {
+          finishPrompt();
+          if (r.response === 0) {
+            dialog.showErrorBox('لم يتم الحفظ',
+              'لم نغلق البرنامج لأن الواجهة لم ترد، وبالتالي لا نستطيع التأكد من حفظ المدخلات الحالية.');
+          }
+        }
+      } catch (err) {
+        finishPrompt();
+        logError('close prompt fallback', err);
+      }
+    }, 1800);
+  });
+  win.on('closed', () => {
+    if (closePromptTimer) clearTimeout(closePromptTimer);
+  });
   return win;
 }
 
@@ -59,6 +127,20 @@ app.whenReady().then(() => {
   }
   ipcMain.handle('api:call', async (_event, action, data) => {
     try {
+      /* تأكيدات رسالة الإغلاق v25: لا تُقبل إلا من نافذة البرنامج
+       * وبنفس توكن الجلسة، ولا تصل لقاعدة البيانات. */
+      if (action === 'closePromptShown' || action === 'closePromptCancel' ||
+          action === 'confirmClose') {
+        if (!data || data.sessionToken !== db.getSessionToken())
+          return { ok: false, error: 'جلسة غير موثقة' };
+        const win = BrowserWindow.fromWebContents(_event.sender);
+        const prompt = win && win.__erpClosePrompt;
+        if (!prompt) return { ok: false, error: 'لا توجد رسالة إغلاق مفتوحة' };
+        if (action === 'closePromptShown') prompt.acknowledge();
+        else if (action === 'closePromptCancel') prompt.cancel();
+        else setImmediate(() => prompt.confirm());
+        return { ok: true };
+      }
       /* اختيار مجلد النسخ الاحتياطي المجدول من نافذة ويندوز (v13) */
       if (action === 'chooseBackupFolder') {
         if (!data || data.sessionToken !== db.getSessionToken())

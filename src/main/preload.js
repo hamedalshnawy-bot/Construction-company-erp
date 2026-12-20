@@ -9,5 +9,12 @@ const sessionToken = flag ? flag.slice('--erp-session='.length) : '';
 
 contextBridge.exposeInMainWorld('api', {
   call: (action, data) => ipcRenderer.invoke('api:call', action,
-    Object.assign({}, data || {}, { sessionToken: sessionToken }))
+    Object.assign({}, data || {}, { sessionToken: sessionToken })),
+  /* v25: زر الإغلاق العلوي لا يقفل فورًا؛ main يطلب من الواجهة
+   * عرض «هل تريد الحفظ؟» أولًا حتى لا تضيع مدخلات غير محفوظة. */
+  onCloseRequest: (callback) => {
+    if (typeof callback !== 'function') return;
+    ipcRenderer.removeAllListeners('app:close-request');
+    ipcRenderer.on('app:close-request', () => callback());
+  }
 });

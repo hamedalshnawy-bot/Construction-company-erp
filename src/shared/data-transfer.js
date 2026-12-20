@@ -1641,6 +1641,208 @@
     return 'P-' + (1024 + Math.max(0, idx));
   }
 
+
+  /* ================= v25: استيراد راجع للخطة ودليل الحسابات =================
+   * نفس أعمدة التصدير ترجع للبرنامج بعد تعديلها في Excel، بمعاينة
+   * وكشف تكرار وأخطاء قبل الحفظ. الحفظ ونسخة الأمان في طبقة البيانات. */
+  const GENERIC_IMPORT_TYPES = {
+    budgets: { label:'بنود الخطة والموازنة', singular:'بند خطة', section:'projects',
+      fields:[
+        {key:'project',label:'المشروع',aliases:['اسم المشروع','project','project name']},
+        {key:'projectCode',label:'كود المشروع',aliases:['project code']},
+        {key:'category',label:'بند الخطة',aliases:['البند','اسم البند','category','budget item']},
+        {key:'planned',label:'التكلفة المخططة (جنيه)',aliases:['التكلفة المخططة','المبلغ المخطط','المخطط','planned','planned cost','amount']},
+        {key:'notes',label:'ملاحظات',aliases:['ملحوظات','notes','note']}]},
+    chartAccounts: { label:'دليل الحسابات', singular:'حساب', section:'accountant',
+      fields:[
+        {key:'code',label:'الكود',aliases:['كود الحساب','code','account code']},
+        {key:'name',label:'اسم الحساب',aliases:['الحساب','name','account','account name']},
+        {key:'type',label:'التصنيف',aliases:['نوع الحساب','type','classification']},
+        {key:'parentCode',label:'الحساب الرئيسي',aliases:['الكود الرئيسي','parent','parent code']},
+        {key:'active',label:'الحالة',aliases:['نشط','active','status']},
+        {key:'notes',label:'ملاحظات',aliases:['ملحوظات','notes','note']}]}
+  };
+  function genericTemplateRows(kind) {
+    const type = GENERIC_IMPORT_TYPES[kind];
+    if (!type) throw new Error('نوع استيراد غير معروف: ' + kind);
+    const example = kind === 'budgets'
+      ? ['مثال: مشروع النيل (احذف الصف قبل الاستيراد)','P-1024','محارة',500000,'']
+      : ['5990','مثال: مصروفات متنوعة (احذف الصف قبل الاستيراد)','مصروفات','','نشط',''];
+    return [type.fields.map(f=>f.label), example];
+  }
+  function genericRowsToObjects(kind, rows) {
+    const type = GENERIC_IMPORT_TYPES[kind];
+    const list = arr(rows);
+    if (list.length && list.every(r=>isObj(r))) {
+      const map = new Map();
+      for (const f of type.fields) for (const label of [f.key,f.label].concat(f.aliases||[])) {
+        const n = normalizeHeader(label); if (n && !map.has(n)) map.set(n,f.key);
+      }
+      return { objects:list.map((row,i)=>{
+        const values={}; for (const [k,v] of Object.entries(row)) {
+          const key=map.get(normalizeHeader(k)); if (key && !(key in values)) values[key]=v;
+        } return {rowNumber:i+1,values,empty:isEmptyRow(row)};
+      }), errors:[], warnings:[] };
+    }
+    if (!list.length) return {objects:[],errors:['الملف فاضي'],warnings:[]};
+    const map = new Map();
+    for (const f of type.fields) for (const label of [f.key,f.label].concat(f.aliases||[])) {
+      const n = normalizeHeader(label); if (n && !map.has(n)) map.set(n,f.key);
+    }
+    const warnings=[]; const seen=new Set();
+    const columns=arr(list[0]).map(h=>{
+      if (isEmptyCell(h)) return null;
+      const key=map.get(normalizeHeader(h));
+      if (!key) warnings.push('عمود غير معروف هيتم تجاهله: «'+trim(h)+'»');
+      if (key && seen.has(key)) { warnings.push('عمود مكرر هيتم تجاهله: «'+trim(h)+'»'); return null; }
+      if (key) seen.add(key); return key || null;
+    });
+    const required = kind==='budgets' ? ['category','planned'] : ['code','name','type'];
+    const missing = required.filter(k=>!columns.includes(k));
+    if (missing.length) return {objects:[],warnings,
+      errors:['مش لاقي أعمدة لازمة: '+missing.map(k=>
+        (type.fields.find(f=>f.key===k)||{}).label||k).join('، ')+' — نزّل القالب أو صدّر من البرنامج وعدّل عليه']};
+    return { warnings, errors:[], objects:list.slice(1).map((row,i)=>{
+      const values={}; arr(row).forEach((v,j)=>{ const k=columns[j];
+        if (k && !(k in values)) values[k]=v; });
+      return {rowNumber:i+2,values,empty:isEmptyRow(row)};
+    })};
+  }
+  function genericPlanBase(kind, parsed) {
+    return { ok:!parsed.errors.length, kind, itemsToSave:[], preview:[],
+      summary:{total:0,new:0,duplicates:0,updates:0,errors:0,skipped:0,emptyRows:0},
+      errors:parsed.errors.slice(), warnings:parsed.warnings.slice() };
+  }
+  function planBudgetImport(input) {
+    const opts=input||{}; const parsed=genericRowsToObjects('budgets',opts.rows);
+    const result=genericPlanBase('budgets',parsed); if (!result.ok) return result;
+    const projects=arr(opts.projects), existing=arr(opts.existingBudgets);
+    const duplicateMode=opts.duplicateMode==='update'?'update':'skip';
+    const idFactory=typeof opts.idFactory==='function'?opts.idFactory:()=>defaultImportId('budget');
+    const findProject=(code,name)=>{
+      let byCode=null,byName=null;
+      if (!isEmptyCell(code)) byCode=projects.find(p=>p &&
+        (trim(p.code).toUpperCase()===trim(code).toUpperCase() ||
+         trim(p.id).toUpperCase()===trim(code).toUpperCase() ||
+         projectCodeFallback({projects},p).toUpperCase()===trim(code).toUpperCase()))||null;
+      if (!isEmptyCell(name)) byName=projects.find(p=>p &&
+        normalizeName(p.name)===normalizeName(name))||null;
+      return {byCode,byName};
+    };
+    const seen=new Map();
+    for (const row of parsed.objects) {
+      if (row.empty) { result.summary.emptyRows++; continue; }
+      result.summary.total++;
+      const v=row.values, errors=[], warnings=[];
+      const category=trim(v.category).replace(/\s+/g,' ');
+      if (!category) errors.push('اسم بند الخطة فارغ');
+      const planned=parseNumber(v.planned);
+      if (planned==null || planned<=0) errors.push('التكلفة المخططة لازم تكون رقم أكبر من صفر');
+      const {byCode,byName}=findProject(v.projectCode,v.project);
+      let project=null;
+      if (byCode && byName && byCode.id!==byName.id) errors.push('كود المشروع واسمه مش لنفس المشروع');
+      else project=byCode||byName;
+      if (!project) errors.push('المشروع مش موجود: «'+trim(v.projectCode||v.project||'—')+'»');
+      const entry={rowNumber:row.rowNumber,status:'error',name:category,
+        code:project?projectCodeFallback({projects},project):trim(v.projectCode),
+        phone:'',matchId:null,matchReason:null,errors,warnings,item:null};
+      result.preview.push(entry);
+      if (errors.length) { result.summary.errors++; continue; }
+      const key=project.id+'|'+normalizeName(category);
+      const match=existing.find(b=>b.projectId===project.id &&
+        normalizeName(b.category)===normalizeName(category))||null;
+      if (seen.has(key)) {
+        entry.status='duplicate'; entry.matchReason='file-name';
+        entry.warnings.push('نفس بند المشروع مكرر في الملف (صف '+seen.get(key)+')');
+        result.summary.duplicates++; result.summary.skipped++; continue;
+      }
+      seen.set(key,row.rowNumber);
+      if (match && duplicateMode==='skip') {
+        entry.status='duplicate'; entry.matchId=match.id; entry.matchReason='name';
+        result.summary.duplicates++; result.summary.skipped++; continue;
+      }
+      const item=match ? Object.assign({},match) : {id:idFactory()};
+      item.projectId=project.id; item.category=category; item.planned=money2(planned);
+      if (!isEmptyCell(v.notes) || !match) item.notes=trim(v.notes);
+      entry.item=item; entry.matchId=match?match.id:null;
+      entry.matchReason=match?'name':null;
+      entry.status=match?'update':'new';
+      if (match) result.summary.updates++; else result.summary.new++;
+      result.itemsToSave.push(item);
+    }
+    return result;
+  }
+  const CHART_TYPE_ALIASES = {
+    asset:'asset', assets:'asset', 'اصول':'asset', 'أصول':'asset',
+    liability:'liability', liabilities:'liability', 'خصوم':'liability',
+    equity:'equity', 'حقوق ملكيه':'equity', 'حقوق الملكيه':'equity',
+    revenue:'revenue', income:'revenue', 'ايرادات':'revenue', 'إيرادات':'revenue',
+    expense:'expense', expenses:'expense', 'مصروفات':'expense'
+  };
+  function planChartImport(input) {
+    const opts=input||{}; const parsed=genericRowsToObjects('chartAccounts',opts.rows);
+    const result=genericPlanBase('chartAccounts',parsed); if (!result.ok) return result;
+    const existing=arr(opts.existingChartAccounts);
+    const systemCodes=new Set(arr(opts.systemCodes).map(c=>trim(c)));
+    const duplicateMode=opts.duplicateMode==='update'?'update':'skip';
+    const seen=new Map();
+    const knownCodes=new Set(existing.map(a=>trim(a.code)).concat([...systemCodes]));
+    // أكواد الملف نفسه صالحة كحساب رئيسي حتى لو لسه هتتحفظ
+    for (const row of parsed.objects) if (!row.empty && !isEmptyCell(row.values.code))
+      knownCodes.add(trim(row.values.code));
+    for (const row of parsed.objects) {
+      if (row.empty) { result.summary.emptyRows++; continue; }
+      result.summary.total++;
+      const v=row.values, errors=[], warnings=[];
+      const code=trim(v.code), name=trim(v.name).replace(/\s+/g,' ');
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(code)) errors.push('كود الحساب لازم حروف أو أرقام من غير مسافات');
+      if (!name) errors.push('اسم الحساب فارغ');
+      const type=CHART_TYPE_ALIASES[normalizeHeader(v.type)] || CHART_TYPE_ALIASES[trim(v.type).toLowerCase()];
+      if (!type) errors.push('التصنيف مش معروف — اكتب أصول أو خصوم أو حقوق ملكية أو إيرادات أو مصروفات');
+      const parentCode=trim(v.parentCode);
+      if (parentCode && parentCode===code) errors.push('الحساب ما ينفعش يكون رئيسي لنفسه');
+      else if (parentCode && !knownCodes.has(parentCode))
+        errors.push('الحساب الرئيسي «'+parentCode+'» مش موجود في الدليل ولا في الملف');
+      let active=true;
+      if (!isEmptyCell(v.active)) {
+        const b=parseBoolean(v.active);
+        // parseBoolean: «نشط»=false بمعنى مش مؤرشف؛ هنا الحالة نشط/معطل
+        const norm=normalizeHeader(v.active);
+        if (['نشط','active','شغال','1','نعم','yes','true'].includes(norm)) active=true;
+        else if (['معطل','معطّل','غير نشط','موقوف','inactive','disabled','0','لا','no','false'].includes(norm)) active=false;
+        else if (b==null) warnings.push('حالة الحساب مش مفهومة واعتبرناه نشط: «'+trim(v.active)+'»');
+      }
+      const entry={rowNumber:row.rowNumber,status:'error',name,code,phone:'',
+        matchId:null,matchReason:null,errors,warnings,item:null};
+      result.preview.push(entry);
+      if (errors.length) { result.summary.errors++; continue; }
+      if (seen.has(code)) {
+        entry.status='duplicate'; entry.matchReason='file-code';
+        entry.warnings.push('نفس كود الحساب مكرر في الملف (صف '+seen.get(code)+')');
+        result.summary.duplicates++; result.summary.skipped++; continue;
+      }
+      seen.set(code,row.rowNumber);
+      const match=existing.find(a=>trim(a.code)===code)||null;
+      const isSystem=systemCodes.has(code);
+      if ((match||isSystem) && duplicateMode==='skip') {
+        entry.status='duplicate'; entry.matchId=match?match.id:code; entry.matchReason='code';
+        if (isSystem) entry.warnings.push('حساب نظامي — كوده ثابت والقيود التلقائية مربوطة بيه');
+        result.summary.duplicates++; result.summary.skipped++; continue;
+      }
+      const item=match?Object.assign({},match):{};
+      item.code=code; item.name=name; item.type=type; item.parentCode=parentCode;
+      item.active=active;
+      if (!isEmptyCell(v.notes) || !match) item.notes=trim(v.notes);
+      if (isSystem) entry.warnings.push('حساب نظامي: هيتعدل اسمه وتصنيفه بس وكوده ثابت');
+      entry.item=item; entry.matchId=match?match.id:(isSystem?code:null);
+      entry.matchReason=(match||isSystem)?'code':null;
+      entry.status=(match||isSystem)?'update':'new';
+      if (entry.status==='update') result.summary.updates++; else result.summary.new++;
+      result.itemsToSave.push(item);
+    }
+    return result;
+  }
+
   function makeDataset(id, title, section, columns, rows, extra) {
     return Object.assign({
       id, title, section,
@@ -2031,6 +2233,147 @@
       datasets.push(makeDataset('transactions', 'السندات', 'vouchers', columns, rows));
     }
 
+    /* --- وضع المحاسب (v23): كل شاشة محاسبية قابلة للتصدير Excel --- */
+    {
+      const chart = typeof L.effectiveChart === 'function'
+        ? tryLogic(() => L.effectiveChart(s), arr(L.CHART)) : arr(L.CHART);
+      const typeLabels = L.CHART_TYPES || { asset: 'أصول', liability: 'خصوم',
+        equity: 'حقوق ملكية', revenue: 'إيرادات', expense: 'مصروفات' };
+      const journal = typeof L.accountantJournal === 'function'
+        ? tryLogic(() => L.accountantJournal(s), arr(s.journal)) : arr(s.journal);
+      const trial = typeof L.trialBalance === 'function'
+        ? tryLogic(() => L.trialBalance(journal), []) : [];
+      const trialByCode = new Map(trial.map(r => [String(r.code), r]));
+      const entryTypeLabel = (t) => ({ reversal: 'قيد عكسي', opening: 'افتتاحي',
+        manual: 'يدوي' }[t] || 'تلقائي');
+
+      datasets.push(makeDataset('chartAccounts', 'دليل الحسابات', 'accountant',
+        ['الكود', 'اسم الحساب', 'التصنيف', 'الحساب الرئيسي', 'النوع', 'الحالة',
+         'إجمالي مدين (جنيه)', 'إجمالي دائن (جنيه)', 'الرصيد (جنيه)', 'ملاحظات'],
+        chart.map(c => {
+          const t = trialByCode.get(String(c.code)) || {};
+          return [str(c.code), str(c.name), typeLabels[c.type] || str(c.type),
+            str(c.parentCode), c.system ? 'نظامي' : 'مضاف بواسطة المحاسب',
+            c.active === false ? 'معطّل' : 'نشط',
+            money2(t.debit), money2(t.credit), money2(t.balance), str(c.notes)];
+        })));
+
+      const journalRows = [];
+      for (const e of journal) for (const l of arr(e.lines)) journalRows.push([
+        dateOnly(e.date), str(e.voucherNo), entryTypeLabel(e.type),
+        str(l.code), str(l.account), str(e.description),
+        money2(l.debit), money2(l.credit)]);
+      datasets.push(makeDataset('journalEntries', 'القيود اليومية', 'accountant',
+        ['التاريخ', 'رقم الإذن / القيد', 'نوع القيد', 'كود الحساب', 'الحساب',
+         'البيان', 'مدين (جنيه)', 'دائن (جنيه)'], journalRows));
+
+      datasets.push(makeDataset('trialBalance', 'ميزان المراجعة', 'accountant',
+        ['الكود', 'الحساب', 'التصنيف', 'إجمالي مدين (جنيه)', 'إجمالي دائن (جنيه)',
+         'رصيد مدين (جنيه)', 'رصيد دائن (جنيه)'],
+        trial.map(r => {
+          const c = chart.find(x => String(x.code) === String(r.code)) || {};
+          const bal = money2(r.balance);
+          return [str(r.code), str(r.account), typeLabels[c.type] || '',
+            money2(r.debit), money2(r.credit), bal > 0 ? bal : 0, bal < 0 ? -bal : 0];
+        }).concat([['', 'الإجمالي', '',
+          money2(trial.reduce((x, r) => x + numOr(r.debit), 0)),
+          money2(trial.reduce((x, r) => x + numOr(r.credit), 0)), '', '']])));
+
+      const ledgerRows = [];
+      if (typeof L.accountLedger === 'function') {
+        for (const c of chart) {
+          const led = tryLogic(() => L.accountLedger(s, c.code), { rows: [] });
+          for (const r of arr(led.rows)) ledgerRows.push([
+            str(c.code), str(c.name), dateOnly(r.date), str(r.voucherNo),
+            entryTypeLabel(r.type), str(r.description),
+            money2(r.debit), money2(r.credit), money2(r.balance)]);
+        }
+      }
+      datasets.push(makeDataset('accountLedgers', 'كشوف الحسابات المحاسبية', 'accountant',
+        ['كود الحساب', 'الحساب', 'التاريخ', 'رقم الإذن / القيد', 'نوع القيد',
+         'البيان', 'مدين (جنيه)', 'دائن (جنيه)', 'الرصيد الجاري (جنيه)'], ledgerRows));
+
+      const entryDataset = (id, title, entries) => {
+        const rows = [];
+        for (const e of arr(entries)) for (const l of arr(e.lines)) {
+          const c = chart.find(x => String(x.code) === String(l.code)) || {};
+          rows.push([str(e.voucherNo), dateOnly(e.date), str(e.description),
+            str(l.code), str(c.name || l.code), money2(l.debit), money2(l.credit)]);
+        }
+        return makeDataset(id, title, 'accountant',
+          ['رقم القيد', 'التاريخ', 'البيان', 'كود الحساب', 'الحساب',
+           'مدين (جنيه)', 'دائن (جنيه)'], rows);
+      };
+      datasets.push(entryDataset('openingEntries', 'القيود الافتتاحية', s.openingEntries));
+      datasets.push(entryDataset('manualEntries', 'القيود اليدوية', s.manualEntries));
+
+      const closed = str((s.settings || {}).closedThrough);
+      const periodRows = [['حالة الفترة', closed ? 'مقفلة لحد ' + closed : 'مفيش فترة مقفلة', '']];
+      for (const a of arr(s.auditLog)) {
+        if (a.action !== 'period_close' && a.action !== 'period_open') continue;
+        periodRows.push([a.action === 'period_close' ? 'إقفال فترة' : 'فتح فترة',
+          str(a.label), str(a.at).slice(0, 16).replace('T', ' ') + ' — ' + str(a.actor) +
+          (a.details ? ' — ' + str(a.details) : '')]);
+      }
+      datasets.push(makeDataset('periodClosing', 'إقفال الفترة', 'accountant',
+        ['الحدث', 'التفاصيل', 'الوقت ومين عمله'], periodRows));
+
+      const actionLabels = L.AUDIT_ACTION_LABELS || {};
+      const entityLabels = L.AUDIT_ENTITY_LABELS || {};
+      datasets.push(makeDataset('auditLog', 'سجل التدقيق', 'accountant',
+        ['الوقت', 'مين', 'عمل إيه', 'على إيه', 'الاسم / الرقم', 'التفاصيل'],
+        arr(s.auditLog).slice()
+          .sort((a, b) => str(b.at).localeCompare(str(a.at)))
+          .map(a => [str(a.at).slice(0, 19).replace('T', ' '), str(a.actor),
+            actionLabels[a.action] || str(a.action),
+            entityLabels[a.entityType] || str(a.entityType),
+            str(a.label), str(a.details)])));
+
+      const conv = typeof L.convertedLiquidity === 'function'
+        ? tryLogic(() => L.convertedLiquidity(s, (s.settings || {}).fxRates || {}),
+            { rows: [], totalEgp: 0 }) : { rows: [], totalEgp: 0 };
+      datasets.push(makeDataset('currencies', 'العملات والأسعار المعلنة', 'accountant',
+        ['العملة', 'الكود', 'الرصيد بعملتها', 'السعر المعلن (جنيه/وحدة)',
+         'المحوّل بالجنيه', 'الحسابات'],
+        arr(conv.rows).map(r => [str(r.label), str(r.code), money2(r.total),
+          r.code === 'EGP' ? 1 : money2(r.rate), r.converted == null ? '' : money2(r.converted),
+          arr(r.accounts).map(a => str(a.name) + ' ' + money2(a.balance)).join(' · ')])
+          .concat([['الإجمالي المحوّل بالجنيه (للعرض)', '', '', '', money2(conv.totalEgp), '']])));
+
+      const fin = typeof L.financialStatements === 'function'
+        ? tryLogic(() => L.financialStatements(s), null) : null;
+      if (fin) {
+        const stmtRows = (rows, sign) => arr(rows).map(r =>
+          [str(r.code), str(r.account), money2(sign * numOr(r.balance))]);
+        datasets.push(makeDataset('incomeStatement', 'قائمة الدخل', 'accountant',
+          ['الكود', 'الحساب', 'المبلغ (جنيه)'],
+          [['', 'الإيرادات', '']].concat(stmtRows(fin.groups.revenue, -1))
+            .concat([['', 'إجمالي الإيرادات', money2(fin.revenue)], ['', 'المصروفات', '']])
+            .concat(stmtRows(fin.groups.expense, 1))
+            .concat([['', 'إجمالي المصروفات', money2(fin.expenses)],
+              ['', fin.netProfit >= 0 ? 'صافي الربح' : 'صافي الخسارة', money2(fin.netProfit)]])));
+        datasets.push(makeDataset('balanceSheet', 'المركز المالي', 'accountant',
+          ['الكود', 'الحساب', 'المبلغ (جنيه)'],
+          [['', 'الأصول', '']].concat(stmtRows(fin.groups.asset, 1))
+            .concat([['', 'إجمالي الأصول', money2(fin.assets)], ['', 'الخصوم', '']])
+            .concat(stmtRows(fin.groups.liability, -1))
+            .concat([['', 'إجمالي الخصوم', money2(fin.liabilities)],
+              ['', 'حقوق الملكية', '']])
+            .concat(stmtRows(fin.groups.equity, -1))
+            .concat([['', 'صافي ربح / خسارة الفترة', money2(fin.netProfit)],
+              ['', 'إجمالي الخصوم وحقوق الملكية', money2(fin.liabilities + fin.equityWithProfit)],
+              ['', fin.balanced ? 'الميزانية متوازنة ✓' : 'فيه فرق — راجع القيود', '']])));
+      }
+
+      /* خطة/موازنة المشاريع (بنود حامد المخصصة ضمنها) */
+      datasets.push(makeDataset('budgets', 'بنود الخطة والموازنة', 'projects',
+        ['المشروع', 'كود المشروع', 'بند الخطة', 'التكلفة المخططة (جنيه)', 'ملاحظات'],
+        arr(s.budgets).filter(keep).slice()
+          .sort((a, b) => projectName(a.projectId).localeCompare(projectName(b.projectId), 'ar'))
+          .map(b => [projectName(b.projectId), projectCodeById(b.projectId),
+            str(b.category), money2(b.planned), str(b.notes)])));
+    }
+
     if (Array.isArray(opts.only) && opts.only.length) {
       const wanted = new Set(opts.only);
       return datasets.filter(d => wanted.has(d.id));
@@ -2418,6 +2761,7 @@
     parseNumber, parseBoolean,
     // استيراد الجهات
     IMPORT_TYPES, templateRows, templateSheet, planPartyImport,
+    GENERIC_IMPORT_TYPES, genericTemplateRows, planBudgetImport, planChartImport,
     // تصدير
     exportDatasets, statementDataset, datasetToSheet, datasetsToSheets,
     // أسماء ملفات

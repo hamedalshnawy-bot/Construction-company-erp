@@ -402,6 +402,7 @@ td.amt,th.amt{text-align:left}
 .modal{background:#fff;border-radius:20px;max-width:660px;width:100%;padding:30px;
   box-shadow:0 24px 64px rgba(0,0,0,.45);max-height:90vh;overflow-y:auto}
 .modal h2{font-size:26px}
+.close-prompt-back{z-index:300}
 #toast-root{position:fixed;bottom:26px;left:50%;transform:translateX(-50%);z-index:200;
   display:flex;flex-direction:column;gap:10px;align-items:center;pointer-events:none}
 .toast{background:var(--navy);color:#fff;padding:14px 28px;border-radius:14px;font-size:19.5px;
@@ -414,7 +415,7 @@ td.amt,th.amt{text-align:left}
 @media print{
   html{zoom:1 !important} /* الطباعة دايمًا 100% مهما كان حجم الشاشة */
   body{background:#fff;font-size:15px}
-  .topbar,.sidebar,.no-print,#toast-root{display:none !important}
+  .topbar,.sidebar,.no-print,#toast-root,#modal-root,#close-prompt-root{display:none !important}
   .main{margin:0;padding:10px}
   .card,.item-card,.stat-mini,.proj-card{box-shadow:none;border:1px solid #ccc;break-inside:avoid}
   .print-head{display:block;text-align:center;margin-bottom:14px}
@@ -523,3 +524,26 @@ html,body{overflow-x:clip}
   body.printing-dataset table{font-size:12px}
   body.printing-dataset th,body.printing-dataset td{padding:6px 8px}
 }
+
+/* v25: سند قبض / صرف رسمي للطباعة */
+.formal-voucher{background:#fff;color:#111;border:2px solid #17365d;border-radius:14px;
+  padding:28px;max-width:900px;margin:0 auto}
+.formal-voucher-head{display:flex;justify-content:space-between;gap:24px;align-items:flex-start;
+  border-bottom:3px double #17365d;padding-bottom:16px;margin-bottom:18px}
+.formal-company{font-size:28px;font-weight:900;color:#17365d}
+.formal-voucher-title{font-size:34px;font-weight:900;color:#17365d;text-align:center;
+  border:2px solid #17365d;border-radius:12px;padding:8px 28px}
+.formal-voucher-meta{text-align:left;line-height:1.9}
+.formal-cancelled{border:3px solid #b91c1c;color:#b91c1c;font-size:26px;font-weight:900;
+  text-align:center;padding:8px;border-radius:10px;margin-bottom:16px;transform:rotate(-1deg)}
+.formal-amount{display:flex;justify-content:space-between;align-items:center;
+  background:#eef4fb;border:1px solid #b9cbe2;border-radius:12px;padding:14px 18px;
+  font-size:22px;margin-bottom:18px}
+.formal-amount b{font-size:30px;color:#17365d}
+.formal-voucher table{width:100%;border-collapse:collapse;margin-bottom:18px}
+.formal-voucher th,.formal-voucher td{border:1px solid #9db2cc;padding:10px;text-align:right}
+.formal-voucher th{background:#eef4fb}
+.formal-notes{line-height:2;border-top:1px solid #cbd5e1;padding-top:12px}
+.formal-signatures{display:grid;grid-template-columns:repeat(4,1fr);gap:24px;
+  margin-top:54px;text-align:center;font-weight:800}
+@media print{.formal-voucher{border-width:1px;box-shadow:none;break-inside:avoid}}

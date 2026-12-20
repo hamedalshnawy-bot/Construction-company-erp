@@ -502,14 +502,23 @@ test('exportDatasets: كل الأقسام وsection مفاتيح صلاحيات 
   assert.deepStrictEqual(datasets.map(d => d.id),
     ['clients', 'suppliers', 'contractors', 'employees', 'workers', 'projects',
      'billings', 'checks', 'accounts', 'accountMovements', 'advances',
-     'warehouseMaterials', 'stockMoves', 'transactions']);
+     'warehouseMaterials', 'stockMoves', 'transactions',
+     'chartAccounts', 'journalEntries', 'trialBalance', 'accountLedgers',
+     'openingEntries', 'manualEntries', 'periodClosing', 'auditLog',
+     'currencies', 'incomeStatement', 'balanceSheet', 'budgets']);
   const expectedSection = {
     clients: 'clients', suppliers: 'suppliers', contractors: 'contractors',
     employees: 'employees', workers: 'workers', projects: 'projects',
     billings: 'billings', checks: 'checks', accounts: 'accounts',
     accountMovements: 'accounts', advances: 'advances',
     warehouseMaterials: 'warehouse', stockMoves: 'warehouse',
-    transactions: 'vouchers'
+    transactions: 'vouchers', chartAccounts: 'accountant',
+    journalEntries: 'accountant', trialBalance: 'accountant',
+    accountLedgers: 'accountant', openingEntries: 'accountant',
+    manualEntries: 'accountant', periodClosing: 'accountant',
+    auditLog: 'accountant', currencies: 'accountant',
+    incomeStatement: 'accountant', balanceSheet: 'accountant',
+    budgets: 'projects'
   };
   for (const d of datasets) {
     assert.strictEqual(d.section, expectedSection[d.id], d.id);
@@ -572,7 +581,7 @@ test('exportDatasets بدون Logic (بديل آمن) وخيارات only/بدو
   assert.deepStrictEqual(only.map(d => d.id), ['clients', 'projects']);
   const noTx = DT.exportDatasets(state, Logic, { includeTransactions: false });
   assert.ok(!noTx.some(d => d.id === 'transactions'));
-  assert.deepStrictEqual(DT.exportDatasets({}, null).length, 14);
+  assert.deepStrictEqual(DT.exportDatasets({}, null).length, 24);
 });
 
 test('تصدير كامل إلى XLSX ثم قراءته (أرقام تبقى رقمية)', async () => {

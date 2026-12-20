@@ -22,7 +22,8 @@ const TABLES = {
   boqItems: 'boq_items', changeOrders: 'change_orders',
   retentionReleases: 'retention_releases',
   attachments: 'attachments', auditLog: 'audit_log',
-  openingEntries: 'opening_entries',
+  openingEntries: 'opening_entries', chartAccounts: 'chart_accounts',
+  manualEntries: 'manual_entries',
   materials: 'materials', stockMoves: 'stock_moves',
   purchaseRequests: 'purchase_requests', quotations: 'quotations',
   purchaseOrders: 'purchase_orders', goodsReceipts: 'goods_receipts'
@@ -119,6 +120,9 @@ function settingsState() {
     closedThrough: getSetting('closedThrough') || '',
     backupSchedule: parseSettingJson('backupSchedule', { mode: 'off', folder: '' }),
     lastBackupAt: getSetting('lastBackupAt') || '',
+    lastScheduledBackupAt: getSetting('lastScheduledBackupAt') || '',
+    lastScheduledBackupPath: getSetting('lastScheduledBackupPath') || '',
+    lastScheduledBackupError: getSetting('lastScheduledBackupError') || '',
     fxRates: parseSettingJson('fxRates', {}),
     uiZoom: Logic.normalizeUiZoom(getSetting('uiZoom')),
     uiFont: Logic.normalizeUiFont(getSetting('uiFont')),
@@ -526,8 +530,26 @@ function saveMaterial(item) {
 function saveStockMove(data) {
   data = data || {};
   const state = getState();
-  const raw = Object.assign({}, data);
+  const existing = data.id ? readTable('stock_moves').find(x => x.id === data.id) : null;
+  if (existing && existing.receiptId)
+    return { ok: false, error: 'الحركة دي جزء من إذن استلام مواد — عدّل إذن الاستلام نفسه من «كل الحركات» عشان المخزن ومستحق المورد يفضلوا مترابطين' };
+  if (existing && state.stockMoves.some(x => x.id !== existing.id &&
+      x.materialId === existing.materialId &&
+      String(x.date || '') > String(existing.date || '')))
+    return { ok: false, error: 'في حركات مخزن أحدث لنفس الصنف مبنية على رصيده ومتوسط تكلفته — عدّل أو احذف الأحدث الأول بالترتيب' };
+  if (existing && existing.billingId) {
+    const bil = Logic.byId(state.billings, existing.billingId);
+    if (bil && Logic.billingPaid(state, bil) > 0.005)
+      return { ok: false, error: 'وارد المخزن ده اتدفع منه للمورد — إلغِ سند الدفع الأول وبعدين عدّل الوارد' };
+  }
+  const raw = Object.assign({}, existing || {}, data);
   if (!raw.id) raw.id = crypto.randomUUID();
+  if (existing) {
+    raw.number = existing.number;
+    raw.billingId = existing.billingId || raw.billingId || null;
+    raw.receiptId = existing.receiptId || null;
+    raw.orderId = existing.orderId || null;
+  }
   if (raw.kind === 'in' && raw.supplierId && !raw.billingId)
     raw.billingId = crypto.randomUUID();
   if (!raw.number) {
@@ -535,7 +557,11 @@ function saveStockMove(data) {
       : raw.kind === 'issue' ? 'صرف مخزن' : 'مرتجع مخزن';
     raw.number = Logic.nextDocNo(state, 'stockMoves', prefix);
   }
-  const prepared = Logic.prepareStockMove(state, raw);
+  const stateWithout = existing ? Object.assign({}, state, {
+    stockMoves: state.stockMoves.filter(x => x.id !== existing.id),
+    billings: state.billings.filter(x => x.id !== existing.billingId)
+  }) : state;
+  const prepared = Logic.prepareStockMove(stateWithout, raw);
   if (prepared.error) return { ok: false, error: prepared.error };
   const mv = prepared.move;
   transaction(() => {
@@ -543,10 +569,12 @@ function saveStockMove(data) {
     if (prepared.billing) {
       prepared.billing.number = mv.number;
       saveItem('billings', prepared.billing);
+    } else if (existing && existing.billingId) {
+      db.prepare('DELETE FROM billings WHERE id = ?').run(existing.billingId);
     }
   });
   const mat = Logic.byId(getState().materials, mv.materialId);
-  audit('create', 'stockMove', mv.id,
+  audit(existing ? 'update' : 'create', 'stockMove', mv.id,
     (Logic.STOCK_KIND[mv.kind] || mv.kind) + ' ' + mv.number + ' — ' +
     ((mat && mat.name) || '') + ' ' + mv.qty + ' ' + ((mat && mat.unit) || '') +
     ' — ' + Logic.fmt(mv.amount) + ' جنيه',
@@ -661,28 +689,186 @@ function cancelPurchaseOrder(data) {
 /* إذن استلام: وارد مخزن + مستحق مورد في نفس الـtransaction */
 function saveGoodsReceipt(data) {
   data = data || {};
-  const receiptId = crypto.randomUUID();
-  const billingId = crypto.randomUUID();
-  const number = Logic.nextDocNo(getState(), 'goodsReceipts', 'إذن استلام');
-  const prepared = Logic.prepareGoodsReceipt(getState(), Object.assign({}, data, {
+  const existing = data.id
+    ? readTable('goods_receipts').find(x => x.id === data.id) : null;
+  if (data.id && !existing) return { ok: false, error: 'إذن الاستلام مش موجود' };
+  const state = getState();
+  if (existing) {
+    const guard = Logic.movementDeleteError(state, 'goodsReceipt', existing.id);
+    if (guard) return { ok: false, error: guard.replace('احذف', 'عدّل') };
+  }
+  const receiptId = existing ? existing.id : crypto.randomUUID();
+  const billingId = existing ? existing.billingId : crypto.randomUUID();
+  const number = existing ? existing.number
+    : Logic.nextDocNo(state, 'goodsReceipts', 'إذن استلام');
+  const oldMoves = existing
+    ? state.stockMoves.filter(m => m.receiptId === existing.id) : [];
+  const stateWithout = existing ? Object.assign({}, state, {
+    goodsReceipts: state.goodsReceipts.filter(x => x.id !== existing.id),
+    stockMoves: state.stockMoves.filter(m => m.receiptId !== existing.id),
+    billings: state.billings.filter(x => x.id !== existing.billingId)
+  }) : state;
+  const prepared = Logic.prepareGoodsReceipt(stateWithout, Object.assign({}, data, {
     id: receiptId, billingId, number,
-    moveIds: (data.lines || []).map(() => crypto.randomUUID())
+    moveIds: (data.lines || []).map((l, i) =>
+      (oldMoves[i] && oldMoves[i].id) || crypto.randomUUID())
   }));
   if (prepared.error) return { ok: false, error: prepared.error };
   prepared.receipt.number = number;
   prepared.billing.number = number;
   transaction(() => {
+    if (existing)
+      db.prepare("DELETE FROM stock_moves WHERE json_extract(data,'$.receiptId') = ?")
+        .run(existing.id);
     saveItem('goods_receipts', prepared.receipt);
     for (const mv of prepared.moves) saveItem('stock_moves', mv);
     saveItem('billings', prepared.billing);
   });
   const sup = Logic.byId(getState().parties, prepared.receipt.supplierId);
-  audit('create', 'goodsReceipt', receiptId,
+  audit(existing ? 'update' : 'create', 'goodsReceipt', receiptId,
     number + ' — ' + ((sup && sup.name) || '') + ' — ' +
     Logic.fmt(prepared.receipt.total) + ' جنيه',
     Logic.locationLabel(getState(), prepared.receipt.locationId) +
     ' بتاريخ ' + prepared.receipt.date);
   return { ok: true, state: getState(), id: receiptId, number };
+}
+
+
+/* ---------- v24: حذف/إلغاء موحد من «كل الحركات» ---------- */
+function deleteMovement(data) {
+  data = data || {};
+  const type = data.type, id = data.id;
+  const state0 = getState();
+  let section = Logic.movementSectionOf(type);
+  if (type === 'transaction') {
+    const tx0 = (state0.transactions || []).find(x => x.id === id);
+    if (tx0 && (tx0.kind === 'owner_in' || tx0.kind === 'owner_out')) section = 'owner';
+  }
+  const perr = Logic.permissionError(
+    state0.settings && state0.settings.currentUser, section, 'delete');
+  if (perr) return { ok: false, error: perr };
+  const err = Logic.movementDeleteError(state0, type, id);
+  if (err) return { ok: false, error: err };
+  if (type === 'transaction')
+    return cancelVoucher(id, { reason: data.reason || 'حذف من كل الحركات' });
+  if (type === 'budget') return deleteBudget(id);
+  if (type === 'boqItem') return deleteBoqItem(id);
+  if (type === 'changeOrder') return deleteChangeOrder(id);
+  if (type === 'openingEntry') return deleteOpeningEntry(id);
+  if (type === 'manualEntry') return deleteManualEntry(id);
+  if (type === 'purchaseOrder') return cancelPurchaseOrder({ id });
+  const state = getState();
+  const tableByType = {
+    advance: 'advances', labor: 'labor', guarantee: 'guarantees',
+    recurring: 'recurring', check: 'checks', billing: 'billings',
+    stockMove: 'stockMoves', purchaseRequest: 'purchaseRequests',
+    quotation: 'quotations', goodsReceipt: 'goodsReceipts',
+    cashCount: 'cashCounts', retentionRelease: 'retentionReleases'
+  };
+  const entityByType = {
+    advance: 'advance', labor: 'labor', guarantee: 'guarantee',
+    recurring: 'recurring', check: 'check', billing: 'billing',
+    stockMove: 'stockMove', purchaseRequest: 'purchaseRequest',
+    quotation: 'quotation', goodsReceipt: 'goodsReceipt',
+    cashCount: 'cashCount', retentionRelease: 'retentionRelease'
+  };
+  let label = 'حركة';
+  transaction(() => {
+    if (type === 'advanceSettlement') {
+      const item = readTable('advances').find(x => x.id === id);
+      label = 'تسوية سلفة ' + (item.voucherNo || '');
+      item.settled = 0;
+      item.settledDate = '';
+      saveItem('advances', item);
+      return;
+    }
+    if (type === 'retentionRelease') {
+      const rel = readTable('retention_releases').find(x => x.id === id);
+      label = 'استرداد احتجاز ' + (rel.voucherNo || '');
+      const tx = rel.txId
+        ? readTable('transactions').find(x => x.id === rel.txId) : null;
+      if (tx && !tx.cancelled) {
+        const r = cancelVoucher(tx.id,
+          { reason: data.reason || 'إلغاء استرداد احتجاز من كل الحركات' });
+        if (r.ok === false) throw new Error(r.error);
+      }
+      db.prepare('DELETE FROM retention_releases WHERE id = ?').run(id);
+      return;
+    }
+    const table = tableByType[type];
+    const sqlTable = TABLES[table];
+    const item = (state[table] || []).find(x => x.id === id) || {};
+    label = item.name || item.number || item.voucherNo || item.description ||
+      item.purpose || item.checkNo || type;
+    if (type === 'stockMove' && item.billingId)
+      db.prepare('DELETE FROM billings WHERE id = ?').run(item.billingId);
+    if (type === 'goodsReceipt') {
+      db.prepare("DELETE FROM stock_moves WHERE json_extract(data,'$.receiptId') = ?")
+        .run(id);
+      if (item.billingId)
+        db.prepare('DELETE FROM billings WHERE id = ?').run(item.billingId);
+    }
+    db.prepare(`DELETE FROM ${sqlTable} WHERE id = ?`).run(id);
+    if (type === 'boqItem' || type === 'changeOrder') syncProjectValue(item.projectId);
+  });
+  audit(type === 'advanceSettlement' ? 'cancel' : 'delete',
+    entityByType[type] || (type === 'advanceSettlement' ? 'advance' : 'transaction'),
+    id, label, data.reason ? 'سبب الحذف: ' + data.reason : 'حذف من كل الحركات');
+  return { ok: true, state: getState() };
+}
+function updateRetentionRelease(data) {
+  data = data || {};
+  const existing = readTable('retention_releases').find(x => x.id === data.id);
+  if (!existing) return { ok: false, error: 'استرداد الاحتجاز مش موجود' };
+  const tx = existing.txId
+    ? readTable('transactions').find(x => x.id === existing.txId) : null;
+  if (!tx || tx.cancelled)
+    return { ok: false, error: 'سند الاسترداد ملغي أو مش موجود — سجّل استردادًا جديدًا بدل تعديل الملغي' };
+  const perr = periodError(data.date, 'تعديل استرداد احتجاز') ||
+    periodError(existing.date, 'تعديل استرداد احتجاز');
+  if (perr) return { ok: false, error: perr };
+  const state = getState();
+  const stateWithout = Object.assign({}, state, {
+    retentionReleases: state.retentionReleases.filter(x => x.id !== existing.id),
+    transactions: state.transactions.map(x =>
+      x.id === tx.id ? Object.assign({}, x, { cancelled: true }) : x)
+  });
+  const built = Logic.buildRetentionRelease(stateWithout,
+    Object.assign({}, data, { id: existing.id }));
+  if (built.error) return { ok: false, error: built.error };
+  built.tx.id = tx.id;
+  built.tx.voucherNo = tx.voucherNo;
+  built.release.txId = tx.id;
+  built.release.voucherNo = tx.voucherNo;
+  transaction(() => {
+    const r = saveVoucher(built.tx, { skipAudit: true });
+    if (r.ok === false) throw new Error(r.error || 'ما اتعدلش الاسترداد');
+    saveItem('retention_releases', built.release);
+  });
+  audit('update', 'retentionRelease', existing.id,
+    'استرداد احتجاز — ' + Logic.fmt(built.release.amount) +
+    ' جنيه — سند ' + tx.voucherNo, 'بتاريخ ' + built.release.date);
+  return { ok: true, state: getState(), voucherNo: tx.voucherNo, txId: tx.id };
+}
+function savePurchaseOrder(data) {
+  data = data || {};
+  const existing = readTable('purchase_orders').find(x => x.id === data.id);
+  if (!existing) return { ok: false, error: 'أمر التوريد مش موجود' };
+  if (!Logic.isDateStr(String(data.date || '').slice(0, 10)))
+    return { ok: false, error: 'اكتب تاريخ صحيح لأمر التوريد' };
+  if (data.expectedDate &&
+      !Logic.isDateStr(String(data.expectedDate).slice(0, 10)))
+    return { ok: false, error: 'تاريخ التوريد المتوقع مش صحيح' };
+  const item = Object.assign({}, existing, {
+    date: String(data.date).slice(0, 10),
+    expectedDate: data.expectedDate ? String(data.expectedDate).slice(0, 10) : null,
+    note: String(data.note || '').trim()
+  });
+  saveItem('purchase_orders', item);
+  audit('update', 'purchaseOrder', item.id,
+    (item.number || 'أمر توريد') + ' — ' + Logic.fmt(item.total) + ' جنيه',
+    'تعديل تاريخ/ملحوظة من كل الحركات');
+  return { ok: true, state: getState(), id: item.id, number: item.number };
 }
 
 /* ---------- المرحلة 3 (v13): مرفقات وإقفال وقيود افتتاحية ---------- */
@@ -695,9 +881,10 @@ const attachmentLabel = (a) => 'مرفق «' + (a.name || '') + '»';
 function addAttachment(data) {
   data = data || {};
   if (!Logic.ATTACHMENT_ENTITY_TYPES.includes(data.entityType))
-    return { ok: false, error: 'المرفق لازم يتربط بمشروع أو مستخلص أو سند' };
-  const table = data.entityType === 'project' ? 'projects'
-    : data.entityType === 'billing' ? 'billings' : 'transactions';
+    return { ok: false, error: 'المرفق لازم يتربط بسجل معروف في البرنامج' };
+  const table = ({ project:'projects', billing:'billings', transaction:'transactions',
+    party:'parties', check:'checks', advance:'advances', guarantee:'guarantees',
+    goodsReceipt:'goods_receipts', purchaseOrder:'purchase_orders' })[data.entityType];
   if (!readTable(table).some(x => x.id === data.entityId))
     return { ok: false, error: 'السجل اللي هترفق عليه الملف مش موجود' };
   const buf = Buffer.from(String(data.dataBase64 || ''), 'base64');
@@ -773,7 +960,7 @@ function saveOpeningEntry(item) {
   item = item || {};
   const existing = item.id
     ? readTable('opening_entries').find(x => x.id === item.id) : null;
-  const err = Logic.validateOpeningEntry(item);
+  const err = Logic.validateOpeningEntry(item, getState());
   if (err) return { ok: false, error: err };
   const perr = periodError(item.date, 'تسجيل قيد افتتاحي') ||
     (existing ? periodError(existing.date, 'تعديل قيد افتتاحي') : null);
@@ -803,6 +990,71 @@ function deleteOpeningEntry(id) {
   db.prepare('DELETE FROM opening_entries WHERE id = ?').run(id);
   audit('opening_delete', 'openingEntry', id,
     'قيد افتتاحي ' + (item.voucherNo || '') + ' بتاريخ ' + item.date, '');
+  return { ok: true, state: getState() };
+}
+
+/* دليل حسابات قابل للتحرير + قيود يدوية (v23، وضع المحاسب) */
+function saveChartAccount(item) {
+  item = item || {};
+  const rows = readTable('chart_accounts');
+  const existing = rows.find(x => x.id === item.id) ||
+    rows.find(x => String(x.code) === String(item.code || '').trim()) ||
+    (item.system ? { code: String(item.code).trim() } : null);
+  const err = Logic.validateChartAccount(getState(), item, existing);
+  if (err) return { ok: false, error: err };
+  const rec = { id: existing ? existing.id : (item.id || crypto.randomUUID()),
+    code: String(item.code).trim(), name: String(item.name).trim(),
+    type: item.type, parentCode: String(item.parentCode || '').trim(),
+    notes: String(item.notes || '').trim(), active: item.active !== false };
+  saveItem('chart_accounts', rec);
+  audit('chart_save', 'chartAccount', rec.id,
+    'حساب دليل ' + rec.code + ' — ' + rec.name,
+    (existing ? 'تعديل' : 'إضافة') + (rec.active ? '' : ' — معطّل'));
+  return { ok: true, state: getState() };
+}
+function deleteChartAccount(code) {
+  const err = Logic.chartAccountDeleteError(getState(), code);
+  if (err) return { ok: false, error: err };
+  const item = readTable('chart_accounts').find(x => String(x.code) === String(code));
+  if (item) db.prepare('DELETE FROM chart_accounts WHERE id = ?').run(item.id);
+  audit('chart_delete', 'chartAccount', item ? item.id : null,
+    'حذف حساب دليل ' + code + (item ? ' — ' + item.name : ''), '');
+  return { ok: true, state: getState() };
+}
+function saveManualEntry(item) {
+  item = item || {};
+  const existing = item.id
+    ? readTable('manual_entries').find(x => x.id === item.id) : null;
+  const err = Logic.validateManualEntry(item, getState());
+  if (err) return { ok: false, error: err };
+  const perr = periodError(item.date, existing ? 'تعديل قيد يدوي' : 'تسجيل قيد يدوي') ||
+    (existing ? periodError(existing.date, 'تعديل قيد يدوي') : null);
+  if (perr) return { ok: false, error: perr };
+  if (!item.id) item.id = crypto.randomUUID();
+  if (!item.voucherNo) {
+    const max = readTable('manual_entries').reduce((m, e) => {
+      const n = parseInt(String(e.voucherNo || '').split('-').pop(), 10);
+      return Number.isFinite(n) ? Math.max(m, n) : m;
+    }, 0);
+    item.voucherNo = 'يدوي-' + String(max + 1).padStart(3, '0');
+  }
+  item.description = String(item.description || '').trim();
+  item.lines = item.lines.map(l => ({
+    code: String(l.code), debit: Logic.money(l.debit), credit: Logic.money(l.credit)
+  }));
+  saveItem('manual_entries', item);
+  audit('manual_save', 'manualEntry', item.id,
+    'قيد يدوي ' + item.voucherNo + ' بتاريخ ' + item.date, item.description || '');
+  return { ok: true, state: getState() };
+}
+function deleteManualEntry(id) {
+  const item = readTable('manual_entries').find(x => x.id === id);
+  if (!item) return { ok: false, error: 'القيد اليدوي مش موجود' };
+  const perr = periodError(item.date, 'حذف قيد يدوي');
+  if (perr) return { ok: false, error: perr };
+  db.prepare('DELETE FROM manual_entries WHERE id = ?').run(id);
+  audit('manual_delete', 'manualEntry', id,
+    'قيد يدوي ' + (item.voucherNo || '') + ' بتاريخ ' + item.date, '');
   return { ok: true, state: getState() };
 }
 
@@ -926,13 +1178,25 @@ function runScheduledBackupIfDue(force) {
     const name = 'backup-' + backupStamp() + '-scheduled.json';
     const file = path.join(dir, name);
     fs.writeFileSync(file, exportBackup().json, 'utf8');
-    setSetting('lastBackupAt', new Date().toISOString());
+    const keep = Logic.normalizeBackupKeep(schedule.keep);
+    const scheduledFiles = fs.readdirSync(dir)
+      .filter(f => /^backup-\d{8}-\d{6}-scheduled\.json$/.test(f)).sort();
+    while (scheduledFiles.length > keep) {
+      try { fs.unlinkSync(path.join(dir, scheduledFiles.shift())); } catch (e) { break; }
+    }
+    const nowIso = new Date().toISOString();
+    setSetting('lastBackupAt', nowIso);
+    setSetting('lastScheduledBackupAt', nowIso);
+    setSetting('lastScheduledBackupPath', file);
+    setSetting('lastScheduledBackupError', '');
     audit('backup', 'backup', null, 'نسخة احتياطية مجدولة (' +
       (schedule.mode === 'weekly' ? 'أسبوعية' : 'يومية') + ')', file);
     return { ok: true, due: true, backupPath: file, backupName: name, state: getState() };
   } catch (err) {
-    return { ok: false, error: 'ما قدرتش أعمل النسخة المجدولة (' +
-      String(err && err.message || err) + ') — راجع مجلد النسخ في الإعدادات' };
+    const msg = 'ما قدرتش أعمل النسخة المجدولة (' +
+      String(err && err.message || err) + ') — راجع مجلد النسخ في الإعدادات';
+    try { setSetting('lastScheduledBackupError', msg); } catch (e) {}
+    return { ok: false, error: msg };
   }
 }
 
@@ -1045,6 +1309,9 @@ function importBackup(json, password) {
       if (st.uiLang != null) setSetting('uiLang', Logic.normalizeUiLang(st.uiLang));
       if (st.deliveryAlertDays != null) setSetting('deliveryAlertDays', String(Logic.normalizeDeliveryAlertDays(st.deliveryAlertDays)));
       setSetting('lastBackupAt', st.lastBackupAt || '');
+      setSetting('lastScheduledBackupAt', st.lastScheduledBackupAt || '');
+      setSetting('lastScheduledBackupPath', st.lastScheduledBackupPath || '');
+      setSetting('lastScheduledBackupError', st.lastScheduledBackupError || '');
     }
   });
   audit('import', 'backup', null, 'استرجاع نسخة احتياطية',
@@ -1064,7 +1331,7 @@ function seedDemoInner() {
   const id = () => crypto.randomUUID();
   const accounts = [
     { id: id(), name: 'خزينة المكتب', type: 'cash', bankName: '', accountNo: '', currency: 'EGP', openingBalance: 250000, responsible: 'أمين الخزينة', active: true },
-    { id: id(), name: 'بنك مصر', type: 'bank', bankName: 'بنك مصر', accountNo: '', currency: 'EGP', openingBalance: 1200000, responsible: 'المدير المالي', active: true },
+    { id: id(), name: 'بنك مصر', type: 'bank', bankName: 'بنك مصر', accountNo: '1150001000006750', currency: 'EGP', openingBalance: 1200000, responsible: 'المدير المالي', active: true },
     { id: id(), name: 'البنك التجاري الدولي', type: 'bank', bankName: 'CIB', accountNo: '', currency: 'EGP', openingBalance: 300000, responsible: 'المدير المالي', active: true },
     { id: id(), name: 'InstaPay الشركة', type: 'wallet', bankName: 'InstaPay', accountNo: '', currency: 'EGP', openingBalance: 45000, responsible: 'المحاسب', active: true },
     { id: id(), name: 'فودافون كاش', type: 'wallet', bankName: 'Vodafone Cash', accountNo: '', currency: 'EGP', openingBalance: 18000, responsible: 'المحاسب', active: true }
@@ -1167,7 +1434,9 @@ function actionRecordExists(action, data) {
     saveLabor: 'labor', saveMaterial: 'materials',
     saveStockMove: 'stock_moves', savePurchaseRequest: 'purchase_requests',
     saveQuotation: 'quotations', createPurchaseOrder: 'purchase_orders',
-    saveGoodsReceipt: 'goods_receipts', saveOpeningEntry: 'opening_entries'
+    saveGoodsReceipt: 'goods_receipts', saveOpeningEntry: 'opening_entries',
+    saveChartAccount: 'chart_accounts', saveManualEntry: 'manual_entries',
+    saveCashCount: 'cash_counts', savePurchaseOrder: 'purchase_orders'
   };
   const table = tableByAction[action];
   if (!table) return false;
@@ -1188,8 +1457,24 @@ function permissionGuard(action, data) {
     if (keys.length && keys.every(k => personal.includes(k))) return null;
   }
   if (action === 'runScheduledBackup') return null;
-  if (action === 'openAttachment')
-    return Logic.permissionError(user, 'reports', 'view');
+  if (action === 'openAttachment' || action === 'deleteAttachment') {
+    const meta = readTable('attachments').find(x => x.id === (data && data.id));
+    if (meta) {
+      data.entityType = meta.entityType;
+      if (meta.entityType === 'party') {
+        const party = readTable('parties').find(x => x.id === meta.entityId);
+        data.entityKind = party && party.kind;
+      }
+      if (action === 'openAttachment')
+        return Logic.permissionError(user,
+          Logic.attachmentSection(meta.entityType, data.entityKind), 'view');
+    }
+  }
+  if (action === 'addAttachment' && data && data.entityType === 'party' &&
+      !data.entityKind) {
+    const party = readTable('parties').find(x => x.id === data.entityId);
+    data.entityKind = party && party.kind;
+  }
   const req = Logic.actionPermissions(action, data, actionRecordExists(action, data));
   if (!req) return null;
   if (req.adminOnly) return 'العملية دي للمدير الرئيسي بس';
@@ -1283,6 +1568,74 @@ function importParties(data) {
   return { ok: true, state: getState(), report: plan,
     imported: items.length, backupPath: bak.path, backupName: bak.name };
 }
+
+function importBudgets(data) {
+  data = data || {};
+  if (!Array.isArray(data.rows) || !data.rows.length)
+    return { ok:false, error:'الملف مفيهوش صفوف للاستيراد' };
+  if (data.rows.length > 10001)
+    return { ok:false, error:'الملف كبير قوي — الحد الأقصى 10,000 صف في المرة الواحدة' };
+  const duplicateMode = data.duplicateMode === 'update' ? 'update' : 'skip';
+  const plan = DataTransfer.planBudgetImport({ rows:data.rows,
+    projects:readTable('projects'), existingBudgets:readTable('budgets'),
+    duplicateMode, idFactory:()=>crypto.randomUUID() });
+  const items = plan.itemsToSave || [];
+  if (!items.length) return { ok:true, state:getState(), report:plan, imported:0,
+    backupName:'', message:'مفيش صفوف جديدة اتحفظت — راجع المعاينة والأخطاء والتكرار' };
+  const bak = autoBackup('pre-budget-import');
+  if (!bak.ok) return bak;
+  transaction(() => {
+    for (const item of items) {
+      const err = Logic.validateBudgetItem(getState(), item);
+      if (err) throw new Error(err);
+      saveItem('budgets', item);
+    }
+    const sum = plan.summary || {};
+    audit('import','budget',null,
+      'استيراد بنود خطة من ملف' + (data.fileName ? ': ' + data.fileName : ''),
+      'جديد '+(sum.new||0)+'، تحديث '+(sum.updates||0)+'، تكرار متخطى '+
+      (sum.skipped||0)+'، أخطاء '+(sum.errors||0)+' — نسخة أمان: '+(bak.name||''));
+  });
+  return { ok:true, state:getState(), report:plan, imported:items.length,
+    backupPath:bak.path, backupName:bak.name };
+}
+function importChartAccounts(data) {
+  data = data || {};
+  if (!Array.isArray(data.rows) || !data.rows.length)
+    return { ok:false, error:'الملف مفيهوش صفوف للاستيراد' };
+  if (data.rows.length > 10001)
+    return { ok:false, error:'الملف كبير قوي — الحد الأقصى 10,000 صف في المرة الواحدة' };
+  const duplicateMode = data.duplicateMode === 'update' ? 'update' : 'skip';
+  const plan = DataTransfer.planChartImport({ rows:data.rows,
+    existingChartAccounts:readTable('chart_accounts'),
+    systemCodes:Logic.CHART.map(c=>c.code), duplicateMode });
+  const items = plan.itemsToSave || [];
+  if (!items.length) return { ok:true, state:getState(), report:plan, imported:0,
+    backupName:'', message:'مفيش صفوف جديدة اتحفظت — راجع المعاينة والأخطاء والتكرار' };
+  const bak = autoBackup('pre-chart-import');
+  if (!bak.ok) return bak;
+  transaction(() => {
+    for (const raw of items) {
+      const item = Object.assign({}, raw, {
+        system: Logic.CHART.some(c=>c.code===String(raw.code)) });
+      const r = saveChartAccount(item);
+      if (r.ok === false) throw new Error(r.error || 'حساب الدليل ما اتحفظش');
+    }
+    const sum = plan.summary || {};
+    audit('import','chartAccount',null,
+      'استيراد دليل حسابات من ملف' + (data.fileName ? ': ' + data.fileName : ''),
+      'جديد '+(sum.new||0)+'، تحديث '+(sum.updates||0)+'، تكرار متخطى '+
+      (sum.skipped||0)+'، أخطاء '+(sum.errors||0)+' — نسخة أمان: '+(bak.name||''));
+  });
+  return { ok:true, state:getState(), report:plan, imported:items.length,
+    backupPath:bak.path, backupName:bak.name };
+}
+function recordPrint(data) {
+  data = data || {};
+  audit('print', data.entityType || 'transaction', data.entityId || null,
+    'طباعة: ' + String(data.title || 'سند'), String(data.details || ''));
+  return { ok:true, state:getState() };
+}
 function recordExport(data) {
   data = data || {};
   audit('export', 'data', null,
@@ -1350,8 +1703,18 @@ function handle(action, data) {
     }
     case 'saveVoucher': case 'saveTransfer': return saveVoucher(data.tx);
     case 'cancelVoucher': return cancelVoucher(data.id, { reason: data.reason });
-    case 'saveAccount': auditSave('accounts', 'account', data.item || {},
-      (data.item && data.item.name) + ' (' + Logic.currencyLabel(Logic.currencyCodeOf(data.item)) + ')'); break;
+    case 'deleteMovement': return deleteMovement(data);
+    case 'updateRetentionRelease': return updateRetentionRelease(data);
+    case 'savePurchaseOrder': return savePurchaseOrder(data);
+    case 'saveAccount': {
+      /* v22: مكان الفلوس المختار يحدد نوع الحساب — البنك يفضل
+       * بنكًا ومش بيظهر خزينة كاش */
+      const accItem = Logic.normalizeAccount(data.item || {}, data.placeHint);
+      if (!String(accItem.name || '').trim()) return { ok: false, error: 'اكتب اسم الحساب' };
+      auditSave('accounts', 'account', accItem,
+        accItem.name + ' (' + Logic.currencyLabel(Logic.currencyCodeOf(accItem)) + ')');
+      break;
+    }
     case 'saveParty': {
       const item = data.item || {};
       Logic.mergeProtectedFields(readTable('parties').find(x => x.id === item.id), item);
@@ -1506,7 +1869,8 @@ function handle(action, data) {
       if (s.backupSchedule) setSetting('backupSchedule', JSON.stringify({
         mode: Logic.BACKUP_SCHEDULE_MODES.includes(s.backupSchedule.mode)
           ? s.backupSchedule.mode : 'off',
-        folder: String(s.backupSchedule.folder || '')
+        folder: String(s.backupSchedule.folder || ''),
+        keep: Logic.normalizeBackupKeep(s.backupSchedule.keep)
       }));
       if (s.fxRates) setSetting('fxRates', JSON.stringify(s.fxRates));
       if (s.uiZoom != null) setSetting('uiZoom', String(Logic.normalizeUiZoom(s.uiZoom)));
@@ -1539,6 +1903,10 @@ function handle(action, data) {
     case 'openPeriod': return openPeriod(data);
     case 'saveOpeningEntry': return saveOpeningEntry(data.item);
     case 'deleteOpeningEntry': return deleteOpeningEntry(data.id);
+    case 'saveChartAccount': return saveChartAccount(data.item);
+    case 'deleteChartAccount': return deleteChartAccount(data.code);
+    case 'saveManualEntry': return saveManualEntry(data.item);
+    case 'deleteManualEntry': return deleteManualEntry(data.id);
     case 'runScheduledBackup': return runScheduledBackupIfDue(!!data.force);
     case 'wipeAll': return wipeAll(data.wipePassword);
     case 'exportBackup': {
@@ -1558,6 +1926,9 @@ function handle(action, data) {
     }
     case 'importBackup': return importBackup(data.json, data.password);
     case 'importParties': return importParties(data);
+    case 'importBudgets': return importBudgets(data);
+    case 'importChartAccounts': return importChartAccounts(data);
+    case 'recordPrint': return recordPrint(data);
     case 'recordExport': return recordExport(data);
     case 'manualBackup': {
       const b = autoBackup('manual');

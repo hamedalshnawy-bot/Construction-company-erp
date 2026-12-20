@@ -23,17 +23,17 @@ test('v21 صلاحيات: الاستيراد والتصدير مربوطان ب�
   assert.deepStrictEqual(
     Logic.actionPermissions('importParties',
       { kind: 'client', duplicateMode: 'skip' }),
-    [['clients', 'create']]);
+    [['clients', 'import']]);
   assert.deepStrictEqual(
     Logic.actionPermissions('importParties',
       { kind: 'worker', duplicateMode: 'update' }),
-    [['workers', 'create'], ['workers', 'edit']]);
+    [['workers', 'import'], ['workers', 'edit']]);
   assert.deepStrictEqual(
     Logic.actionPermissions('recordExport', { section: 'clients' }),
-    [['clients', 'view']]);
+    [['clients', 'export']]);
   assert.deepStrictEqual(
     Logic.actionPermissions('recordExport', { section: 'settings' }),
-    [['settings', 'create']]);
+    [['settings', 'export']]);
 });
 
 test('v21 تكامل: استيراد عملاء مع تكرار وخطأ ونسخة أمان وتدقيق', () => {

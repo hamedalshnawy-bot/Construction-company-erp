@@ -16,9 +16,11 @@ test('v18 الصلاحيات: متوقف يعني لا عرض ولا تسجيل 
     reports: { delete: true }
   });
   assert.deepStrictEqual(p.projects,
-    { view: false, create: false, edit: false, delete: false });
+    { view: false, create: false, edit: false, delete: false,
+      export: false, import: false, print: false, approve: false });
   assert.deepStrictEqual(p.accounts,
-    { view: true, create: true, edit: false, delete: false });
+    { view: true, create: true, edit: false, delete: false,
+      export: true, import: true, print: true, approve: false });
   assert.strictEqual(p.vouchers.view, true, 'التعديل يستلزم العرض');
   assert.strictEqual(p.reports.view, true, 'المسح يستلزم العرض');
   assert.strictEqual(p.settings.view, true, 'الافتراضي عرض فقط');
