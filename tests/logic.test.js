@@ -361,10 +361,12 @@ test('v10: الجهات القديمة بلا كود تأخذ أكوادها ت�
 test('v10: ربط سلفة/عهدة بموظف مكوّد وملخصه وكشفه يطابق رصيده', () => {
   const s = employeeState();
   // ملخص الموظف: عهدة 30,000 اتسوّى منها 12,000 — الباقي 18,000
-  assert.deepStrictEqual(Logic.advanceSummary(s, 'emp1'),
-    { count: 1, openCount: 1, total: 30000, settled: 12000, open: 18000 });
-  assert.deepStrictEqual(Logic.advanceSummary(s, 'emp2'),
-    { count: 1, openCount: 1, total: 8000, settled: 0, open: 8000 });
+  const sum1 = Logic.advanceSummary(s, 'emp1');
+  assert.deepStrictEqual([sum1.count, sum1.openCount, sum1.total, sum1.settled, sum1.open],
+    [1, 1, 30000, 12000, 18000]);
+  const sum2 = Logic.advanceSummary(s, 'emp2');
+  assert.deepStrictEqual([sum2.count, sum2.openCount, sum2.total, sum2.settled, sum2.open],
+    [1, 1, 8000, 0, 8000]);
   // رصيد المهندس = سلفة قديمة أول مدة 5,000 + باقي العهدة 18,000
   assert.strictEqual(Logic.partyBalance(s, 'emp1'), 23000);
   const st = Logic.statementFor(s, { type: 'party', id: 'emp1' });

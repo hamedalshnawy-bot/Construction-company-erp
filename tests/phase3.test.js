@@ -199,7 +199,9 @@ test('v13 توافق استيراد: جداول v13 اختيارية والغل�
   assert.strictEqual(Logic.validateImportBackup(backup).ok, true);
   const broken = JSON.parse(JSON.stringify(backup));
   broken.state.attachments[0].entityId = 'مش-موجود';
-  assert.strictEqual(Logic.validateImportBackup(broken).ok, false);
+  const brokenResult = Logic.validateImportBackup(broken);
+  assert.strictEqual(brokenResult.ok, true, 'المرفق اليتيم يتنظف ولا يفسد النسخة');
+  assert.strictEqual(brokenResult.state.attachments.length, 0);
   const unbalanced = JSON.parse(JSON.stringify(backup));
   unbalanced.state.openingEntries[0].lines[1].credit = 50;
   assert.strictEqual(Logic.validateImportBackup(unbalanced).ok, false);
@@ -454,9 +456,14 @@ test('ترابط: سيناريو متكامل — كل الأرقام مسمّع
 
   // عهدة مهندس 50,000 وتسوية جزئية 30,000
   st = mk('saveAdvance', { id: 'lk-adv', partyId: 'lk-emp', projectId: 'lk-proj',
+    accountId: 'lk-cash', paymentMethod: 'كاش', cashPosted: true,
     date: D + '04', amount: 50000, settled: 0, purpose: 'عهدة موقع' });
   st = mk('saveAdvance', { id: 'lk-adv', partyId: 'lk-emp', projectId: 'lk-proj',
-    date: D + '04', amount: 50000, settled: 30000, settledDate: D + '12', purpose: 'عهدة موقع' });
+    accountId: 'lk-cash', paymentMethod: 'كاش', cashPosted: true,
+    date: D + '04', amount: 50000, settled: 30000, settledDate: D + '12',
+    settlements: [{ id: 'lk-adv-set1', date: D + '12', amount: 30000,
+      type: 'expense', projectId: 'lk-proj', category: 'مصروفات موقع' }],
+    purpose: 'عهدة موقع' });
 
   // شيك صادر للمورد 40,000 وترحيله من البنك
   st = mk('saveCheck', { id: 'lk-chk1', direction: 'out', partyId: 'lk-sup',
@@ -484,19 +491,19 @@ test('ترابط: سيناريو متكامل — كل الأرقام مسمّع
 
   /* ----- التحقق: نفس الرقم في كل الشاشات ----- */
   // الخزينة والبنوك وكارت «معايا كام»
-  assert.strictEqual(Logic.accountBalance(st, 'lk-cash'), 592000); // 100+600−100−8
+  assert.strictEqual(Logic.accountBalance(st, 'lk-cash'), 542000); // 100+600−100−50 عهدة−8
   assert.strictEqual(Logic.accountBalance(st, 'lk-bank'), -205000); // 50−200−40−15
-  assert.strictEqual(Logic.totalLiquidity(st) - liq0, 387000); // 150 افتتاحي +237 صافي الشهر
-  assert.strictEqual(Logic.statementFor(st, { type: 'account', id: 'lk-cash' }).closing, 592000);
+  assert.strictEqual(Logic.totalLiquidity(st) - liq0, 337000); // 150 افتتاحي +187 صافي الشهر
+  assert.strictEqual(Logic.statementFor(st, { type: 'account', id: 'lk-cash' }).closing, 542000);
   assert.strictEqual(Logic.statementFor(st, { type: 'account', id: 'lk-bank' }).closing, -205000);
 
   // تقارير الداخل/الخارج وحركة البنوك لنفس الشهر
   const per = Logic.totalsByPeriod(st, 'month', '2027-03');
-  assert.deepStrictEqual([per.in, per.out, per.net], [600000, 363000, 237000]);
+  assert.deepStrictEqual([per.in, per.out, per.net], [600000, 413000, 187000]);
   const mv = Logic.bankMovement(st, 'month', '2027-03');
   const mvCash = mv.find(x => x.account.id === 'lk-cash');
   const mvBank = mv.find(x => x.account.id === 'lk-bank');
-  assert.deepStrictEqual([mvCash.in, mvCash.out, mvCash.balance], [600000, 108000, 592000]);
+  assert.deepStrictEqual([mvCash.in, mvCash.out, mvCash.balance], [600000, 158000, 542000]);
   assert.deepStrictEqual([mvBank.in, mvBank.out, mvBank.balance], [0, 255000, -205000]);
   assert.strictEqual(mvCash.in + mvBank.in, per.in);
   assert.strictEqual(mvCash.out + mvBank.out, per.out);
@@ -525,7 +532,7 @@ test('ترابط: سيناريو متكامل — كل الأرقام مسمّع
   const ps = Logic.projectSummary(st, 'lk-proj');
   assert.strictEqual(ps.contractValue, 5000000);
   assert.strictEqual(ps.received, 600000);
-  assert.strictEqual(ps.paid, 348000); // 200 مورد +100 مقاول +40 شيك +8 يومية
+  assert.strictEqual(ps.paid, 378000); // 200 مورد +100 مقاول +40 شيك +8 يومية +30 تسوية عهدة مصروف
   assert.strictEqual(ps.owed, 195000); // 10 مورد +185 مقاول
   assert.strictEqual(ps.remaining, 4400000);
   assert.strictEqual(ps.expectedProfit, 3300000); // 5,000,000 − خطة 1,700,000
@@ -533,7 +540,7 @@ test('ترابط: سيناريو متكامل — كل الأرقام مسمّع
   assert.strictEqual(ps.retentionHeldByUs, 15000);
   assert.strictEqual(Logic.statementFor(st, { type: 'project', id: 'lk-proj' }).closing,
     Logic.projectBalance(st, 'lk-proj'));
-  assert.strictEqual(Logic.projectBalance(st, 'lk-proj'), 190000);
+  assert.strictEqual(Logic.projectBalance(st, 'lk-proj'), 152000); // يشمل يومية العمال 8,000 تكلفة مباشرة على المشروع
 
   // المستخلصات والاحتجاز
   const b1 = st.billings.find(b => b.id === 'lk-b1');
@@ -563,7 +570,7 @@ test('ترابط: سيناريو متكامل — كل الأرقام مسمّع
   const receipt = st.transactions.find(t => t.description === 'قبض من العميل');
   r = call('cancelVoucher', { id: receipt.id, reason: 'اختبار ترابط' });
   assert.strictEqual(r.ok, true, r.error); st = r.state;
-  assert.strictEqual(Logic.accountBalance(st, 'lk-cash'), -8000);
+  assert.strictEqual(Logic.accountBalance(st, 'lk-cash'), -58000);
   assert.strictEqual(Logic.partyBalance(st, 'lk-client'), 1000000);
   assert.strictEqual(Logic.projectSummary(st, 'lk-proj').received, 0);
   const tb2 = Logic.trialBalance(Logic.accountantJournal(st));

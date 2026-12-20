@@ -23,6 +23,14 @@
     return (neg ? '-' : '') + s;
   }
 
+  /* عدّاد بلا كسور .00 (عدد حركات/أيام/سجلات) مع فواصل آلاف */
+  function fmtCount(n) {
+    const v = Number(n) || 0;
+    if (Number.isInteger(v))
+      return v.toLocaleString('en-US', { maximumFractionDigits: 0 });
+    return v.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+  }
+
   const activeTx = (state) => (state.transactions || []).filter(t => !t.cancelled);
   const byId = (arr, id) => (arr || []).find(x => x.id === id) || null;
 
@@ -47,19 +55,144 @@
     return localDate(new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))) === s;
   };
 
-  /* مبلغ تسوية السلفة بالقروش.
-   * توافق v7: settled كان boolean — true = السلفة كلها اتسوّت، false = صفر.
-   * من v8: settled رقم = المبلغ المُسوّى بالجنيه (وبيُختصر عند مبلغ السلفة). */
+  /* ---------- السلف والعهد (v26) ----------
+   * نموذج معتمد: advance.accountId/paymentMethod/cashPosted/
+   * legacyAdvance/settlements[]، وكل تسوية
+   * {id,date,amount,type,accountId,projectId,budgetItemId,category,notes}
+   * وtype واحدة من expense|cash_return|deduction (وbillingId اختياري
+   * في الخصم لربطه بمستخلص بعينه). settled رقم متزامن دائمًا مع
+   * مجموع التسويات بعد التطبيع.
+   * - سلفة جديدة cashPosted=true: تنقص حسابها مرة واحدة وتزيد عهدة
+   *   الشخص (partyBalance) لحد ما تتسوى.
+   * - سلفة قديمة legacyAdvance=true وcashPosted=false: لا تنقص
+   *   الخزينة رجعيًا حتى لا تتكسر أرصدة v25، وتسويتها القديمة
+   *   المخزنة في settled تتحول عند التطبيع لتسوية legacySettlement
+   *   لا تحرك نقدية ولا تكلفة ولا مستحقًا مرة تانية.
+   * - cash_return يزيد حساب التسوية نقديًا، وexpense تكلفة/مدفوع
+   *   مشروع بلا نقدية، وdeduction يخصم من مستحق الشخص بلا نقدية
+   *   وبلا تكلفة مكررة (ولو مربوط بمستخلص يدخل مدفوعه ومتبقيه). */
+  const ADVANCE_SETTLEMENT_TYPES = ['expense', 'cash_return', 'deduction'];
+  const advanceSettlementsRaw = (adv) =>
+    (adv && Array.isArray(adv.settlements) ? adv.settlements : [])
+      .filter(x => x && typeof x === 'object');
+  function settlementPiasters(adv, type, opts) {
+    opts = opts || {};
+    let total = 0;
+    for (const st of advanceSettlementsRaw(adv)) {
+      if (type && st.type !== type) continue;
+      if (opts.nonLegacy && st.legacySettlement) continue;
+      if (opts.projectId !== undefined &&
+          (st.projectId || (adv && adv.projectId) || null) !== opts.projectId) continue;
+      if (opts.billingId !== undefined && (st.billingId || null) !== opts.billingId) continue;
+      if (opts.excludeSettlementId && st.id === opts.excludeSettlementId) continue;
+      const n = Number(st.amount);
+      if (Number.isFinite(n) && n > 0) total += toPiasters(n);
+    }
+    return total;
+  }
+  /* مبلغ تسوية السلفة بالقروش: settled boolean قديم (v7) أو رقم
+   * (v8)، ومن v26 التسويات هي المصدر. لو الرقم القديم أكبر من
+   * مجموع التسويات (بيانات لسه ما اتطبعتش) يفضل الأكبر حتى لا
+   * تقفز العهدة المفتوحة، والتطبيع بيحوّل الفرق لتسوية قديمة. */
   function settledPiasters(adv) {
     if (!adv) return 0;
     const amt = toPiasters(adv.amount);
-    if (adv.settled === true) return amt;
-    const n = Number(adv.settled);
-    return Number.isFinite(n) && n > 0 ? Math.min(toPiasters(n), amt) : 0;
+    if (amt <= 0) return 0;
+    const fromSettlements = settlementPiasters(adv);
+    let legacy = 0;
+    if (adv.settled === true) legacy = amt;
+    else {
+      const n = Number(adv.settled);
+      if (Number.isFinite(n) && n > 0) legacy = toPiasters(n);
+    }
+    return Math.min(amt, Math.max(fromSettlements, legacy));
   }
   const settledValue = (adv) => fromPiasters(settledPiasters(adv));
+  const advanceOpenPiasters = (adv) =>
+    Math.max(0, toPiasters(adv && adv.amount) - settledPiasters(adv));
+  const advanceOpen = (adv) => fromPiasters(advanceOpenPiasters(adv));
   const isSettledAdvance = (adv) =>
     !!adv && toPiasters(adv.amount) > 0 && settledPiasters(adv) >= toPiasters(adv.amount);
+  const advanceCashPosted = (adv) => !!(adv && adv.cashPosted === true && adv.accountId);
+  const isLegacyAdvance = (adv) =>
+    !!adv && !advanceCashPosted(adv) &&
+    (adv.legacyAdvance === true || adv.cashPosted === undefined);
+  function advanceSettlementTotals(adv) {
+    const out = { expense: 0, cash_return: 0, deduction: 0, legacy: 0, total: 0 };
+    for (const st of advanceSettlementsRaw(adv)) {
+      const amt = toPiasters(st.amount);
+      if (!(amt > 0)) continue;
+      if (st.legacySettlement) out.legacy += amt;
+      else if (out[st.type] !== undefined) out[st.type] += amt;
+      out.total += amt;
+    }
+    const cap = toPiasters(adv && adv.amount);
+    for (const k of Object.keys(out)) out[k] = fromPiasters(Math.min(out[k], cap));
+    out.settled = settledValue(adv);
+    out.open = advanceOpen(adv);
+    return out;
+  }
+  /* تطبيع سلفة في مكانها (ترحيل/استيراد/حفظ): مزامنة settled
+   * وsettledDate، وتحويل التسوية القديمة الرقمية لتسوية صريحة
+   * legacySettlement، وتثبيت أن القديمة لا تحرك الخزينة رجعيًا.
+   * لا يتحقق من المراجع ولا الفترة — ده شغل validateAdvance. */
+  function normalizeAdvance(adv) {
+    if (!adv || typeof adv !== 'object') return adv;
+    adv.amount = money(adv.amount);
+    adv.accountId = adv.accountId || null;
+    adv.projectId = adv.projectId || null;
+    adv.paymentMethod = String(adv.paymentMethod || '').trim() ||
+      (adv.cashPosted === true ? 'كاش' : '');
+    const wasUndefinedCash = adv.cashPosted === undefined;
+    if (adv.cashPosted === true && adv.accountId) {
+      adv.cashPosted = true;
+      if (adv.legacyAdvance === undefined) adv.legacyAdvance = false;
+    } else {
+      adv.cashPosted = false;
+      adv.legacyAdvance = adv.legacyAdvance === true || wasUndefinedCash ||
+        adv.legacyAdvance === undefined;
+    }
+    const legacySettled = adv.settled === true ? toPiasters(adv.amount)
+      : (Number.isFinite(Number(adv.settled)) && Number(adv.settled) > 0
+        ? toPiasters(adv.settled) : 0);
+    const settlements = advanceSettlementsRaw(adv).map((st, i) => {
+      const type = st.type;
+      const out = Object.assign({}, st, {
+        id: st.id || ((adv.id || 'advance') + ':settlement-' + (i + 1)),
+        date: String(st.date || adv.settledDate || adv.date || '').slice(0, 10),
+        amount: money(st.amount), type,
+        accountId: type === 'cash_return' ? (st.accountId || adv.accountId || null) : null,
+        projectId: st.projectId || (type === 'cash_return' ? null : adv.projectId || null),
+        budgetItemId: type === 'expense' ? (st.budgetItemId || null) : null,
+        billingId: type === 'deduction' ? (st.billingId || null) : null,
+        category: String(st.category || '').trim() ||
+          (type === 'cash_return' ? 'رد نقدي من عهدة'
+            : type === 'deduction' ? 'خصم من مستحق' : 'مصروفات من عهدة'),
+        notes: String(st.notes || '')
+      });
+      if (st.legacySettlement) out.legacySettlement = true;
+      else delete out.legacySettlement;
+      return out;
+    });
+    const sum = settlements.reduce((x, st) => x + toPiasters(st.amount), 0);
+    if (legacySettled > sum && toPiasters(adv.amount) > sum) {
+      settlements.push({
+        id: (adv.id || 'advance') + ':legacy-settlement',
+        date: String(adv.settledDate || adv.date || '').slice(0, 10),
+        amount: fromPiasters(Math.min(legacySettled, toPiasters(adv.amount)) - sum),
+        type: 'deduction', accountId: null,
+        projectId: adv.projectId || null, budgetItemId: null, billingId: null,
+        category: 'تسوية سابقة', notes: '', legacySettlement: true
+      });
+    }
+    adv.settlements = settlements;
+    const total = settlements.reduce((x, st) => x + toPiasters(st.amount), 0);
+    adv.settled = fromPiasters(Math.min(total, toPiasters(adv.amount)));
+    const dates = settlements.map(st => st.date).filter(d => isDateStr(d)).sort();
+    adv.settledDate = adv.settled > 0
+      ? (dates[dates.length - 1] || adv.settledDate || '') : '';
+    return adv;
+  }
 
   /* ---------- تكويد الجهات (v10) ----------
    * كل جهة لها كود ثابت لا يتغير ولا يتكرر: عميل CLI-0001، مورد
@@ -115,46 +248,307 @@
     }, 0);
     return 'عهدة-' + String(max + 1).padStart(4, '0');
   }
-  /* ملخص سلف وعهد شخص واحد — من نفس أرقام الكشف والرصيد */
+  /* ملخص سلف وعهد شخص واحد — من نفس أرقام الكشف والرصيد،
+   * مع تفصيل التسويات بالنوع والنقدي الفعلي مقابل القديم. */
   function advanceSummary(state, partyId) {
     let total = 0, settled = 0, openCount = 0, count = 0;
+    let expense = 0, cashReturn = 0, deduction = 0, legacySettled = 0;
+    let cashPosted = 0, legacyOpen = 0;
     for (const adv of (state && state.advances) || []) {
       if (adv.partyId !== partyId) continue;
       count++;
       total += toPiasters(adv.amount);
       settled += settledPiasters(adv);
       if (!isSettledAdvance(adv)) openCount++;
+      expense += settlementPiasters(adv, 'expense', { nonLegacy: true });
+      cashReturn += settlementPiasters(adv, 'cash_return', { nonLegacy: true });
+      deduction += settlementPiasters(adv, 'deduction', { nonLegacy: true });
+      legacySettled += advanceSettlementsRaw(adv)
+        .filter(st => st.legacySettlement)
+        .reduce((x, st) => x + toPiasters(st.amount), 0);
+      if (advanceCashPosted(adv)) cashPosted += toPiasters(adv.amount);
+      if (isLegacyAdvance(adv)) legacyOpen += advanceOpenPiasters(adv);
     }
     return {
       count, openCount,
       total: fromPiasters(total), settled: fromPiasters(settled),
-      open: fromPiasters(total - settled)
+      open: fromPiasters(total - settled),
+      expenseSettled: fromPiasters(expense),
+      cashReturned: fromPiasters(cashReturn),
+      deductionSettled: fromPiasters(deduction),
+      legacySettled: fromPiasters(legacySettled),
+      cashPostedTotal: fromPiasters(cashPosted),
+      legacyOpen: fromPiasters(legacyOpen)
     };
+  }
+
+  /* ---------- طبيعة تخصيص السند (26.0.1) ----------
+   * account = دفعة تحت الحساب/سداد مستحق: تغيّر رصيد الجهة
+   * وتسوّي مستخلصًا/فاتورة. direct = مصروف أو إيراد مباشر خلص:
+   * يحرّك النقدية وتكلفة/إيراد المشروع، لكنه لا يترك للجهة رصيدًا
+   * وهميًا (إيجار لمالك، شاي وقهوة، مرتب). التخصيصات القديمة بلا
+   * nature تُستنتج بحذر من البند: بنود المصروف/الإيراد المباشر
+   * direct، والدفعة المقدمة وسداد المستخلصات account، والغامض
+   * يبقى account حتى لا تتغير أرصدة قديمة بصمت. */
+  const DIRECT_ALLOCATION_CATEGORIES = new Set([
+    'إيجارات', 'إيجار مقر', 'مصروفات إدارية', 'ضرائب ورسوم', 'مرتبات وأجور',
+    'أجور عمال', 'بيع مواد', 'إيرادات أخرى', 'مصروفات أخرى',
+    'ضيافة', 'شاي وقهوة', 'بوفيه'
+  ]);
+  const ACCOUNT_ALLOCATION_CATEGORIES = new Set([
+    'دفعة مقدمة', 'دفعة تحت الحساب', 'سداد مستخلصات / فواتير',
+    'تحصيل مستخلصات', 'مواد ومشتريات', 'مقاولو باطن', 'شيكات'
+  ]);
+  function allocationNature(state, tx, al) {
+    if (!al) return 'account';
+    if (al.nature === 'direct' || al.nature === 'account') return al.nature;
+    if (al.billingId) return 'account';
+    const category = String(al.category || (tx && tx.category) || '').trim();
+    if (DIRECT_ALLOCATION_CATEGORIES.has(category)) return 'direct';
+    if (ACCOUNT_ALLOCATION_CATEGORIES.has(category)) return 'account';
+    if (tx && tx.sourceRef) return 'account';
+    return 'account';
+  }
+  const allocationIsDirect = (state, tx, al) =>
+    allocationNature(state, tx, al) === 'direct';
+  /* خصم سلفة من مستحق فاتورة/مستخلص مورد أو مقاول له مقابل في
+   * رصيد الجهة، أما خصمها من مرتب موظف/مهندس أو يومية عامل فهو
+   * تسوية أجر: ينقص العهدة فقط ولا يبقي رصيدًا وهميًا. */
+  function deductionIsBillingSettlement(state, adv, st) {
+    if (!adv || !st || st.type !== 'deduction' || st.legacySettlement) return false;
+    if (st.billingId) return true;
+    const party = byId(state && state.parties, adv.partyId);
+    return !!party && (party.kind === 'supplier' || party.kind === 'contractor');
+  }
+  function deductionAddBackPiasters(state, partyId) {
+    let total = 0;
+    for (const adv of (state && state.advances) || []) {
+      if (adv.partyId !== partyId) continue;
+      for (const st of advanceSettlementsRaw(adv))
+        if (deductionIsBillingSettlement(state, adv, st))
+          total += toPiasters(st.amount);
+    }
+    return total;
   }
 
   /* صافي المستخلص/الفاتورة: net لو موجود وإلا gross */
   const billingNetOf = (b) => money(b && b.net != null ? b.net : (b && b.gross) || 0);
 
-  /* المدفوع من المستخلص/الفاتورة — في v8 مشتق من سندات القبض/الصرف:
-   * مجموع تخصيصات السندات المرتبطة (billingId) بهذا المستخلص.
-   * لو مفيش أي تخصيص مرتبط، بنستخدم القيمة القديمة المخزنة paid كـfallback
-   * لبيانات v7 (قرار توافق موثق في README) — القيمة القديمة ما تتمسحش. */
-  function billingPaid(state, billing) {
+  /* ---------- مدفوع المستخلص من مصدر واحد (v26) ----------
+   * paid = legacyPaidBaseline + تخصيصات السندات + تسويات خصم
+   * سلف مربوطة بالمستخلص، مقصوصًا عند الصافي. baseline هو
+   * المدفوع القديم قبل السندات (حقل paid في v25 كان مجمّدًا
+   * ولا يتحدث مع السندات، فأول سند كان بيخفيه ويقفز الرقم).
+   * عند الترحيل/التطبيع يتحول paid القديم إلى legacyPaidBaseline
+   * وpaid نفسه يبقى الرقم المشتق المتزامن، فلا قفزة ولا ازدواج.
+   * قبل التطبيع، paid القديم نفسه يعامل كـbaseline. */
+  function billingRelatedCashPiasters(state, billing) {
     if (!billing) return 0;
+    const wantKind = billing.kind === 'client_cert' ? 'receipt' : 'payment';
     let total = 0;
-    for (const tx of activeTx(state)) {
+    for (const tx of activeTx(state || {})) {
+      if (tx.kind !== wantKind) continue;
       for (const al of tx.allocations || []) {
-        if (al.billingId && al.billingId === billing.id) total += toPiasters(al.amount);
+        if (al.billingId || al.partyId !== billing.partyId) continue;
+        if (allocationIsDirect(state, tx, al)) continue;
+        if (billing.projectId && al.projectId && al.projectId !== billing.projectId) continue;
+        total += toPiasters(al.amount);
       }
     }
-    if (total > 0) return fromPiasters(total);
-    const legacy = Number(billing.paid);
-    return Number.isFinite(legacy) && legacy > 0 ? money(legacy) : 0;
+    return total;
   }
+  function billingBaselinePiasters(state, billing) {
+    if (!billing) return 0;
+    const base = billing.legacyPaidBaseline;
+    if (base !== undefined && base !== null && Number.isFinite(Number(base)))
+      return Math.max(0, toPiasters(base));
+    const legacy = Number(billing.paid);
+    if (!(Number.isFinite(legacy) && legacy > 0)) return 0;
+    /* قبل ترحيل v26 كان paid قد يمثل نفس تخصيصات السندات الموجودة
+     * أو مدفوعًا سابقًا بلا سندات. الأساس الآمن هو الجزء الزائد عن
+     * التخصيصات/الخصومات الحالية فقط، فلا ازدواج ولا قفزة لأسفل. */
+    let already = billingAllocationsPiasters(state, billing.id) +
+      billingDeductionPiasters(state, billing.id);
+    /* سندات قديمة غير مربوطة بالمستخلص لكن لنفس الجهة/المشروع
+     * غالبًا هي نفس المدفوع المخزن، فتخصم من الأساس حتى لا يعد
+     * المبلغ مرتين. الترحيل الكامل يوزع هذه السندات على
+     * المستخلصات بالترتيب ويخزن baseline صريحًا لكل واحد. */
+    already += billingRelatedCashPiasters(state, billing);
+    return Math.max(0, toPiasters(legacy) - already);
+  }
+  const billingLegacyBaseline = (state, billing) =>
+    fromPiasters(billingBaselinePiasters(state, billing));
+  function billingAllocationsPiasters(state, billingId, excludeTxId) {
+    let total = 0;
+    for (const tx of activeTx(state || {})) {
+      if (excludeTxId && tx.id === excludeTxId) continue;
+      for (const al of tx.allocations || [])
+        if (al.billingId && al.billingId === billingId) total += toPiasters(al.amount);
+    }
+    return total;
+  }
+  function billingDeductionPiasters(state, billingId, excludeSettlementId) {
+    let total = 0;
+    for (const adv of (state && state.advances) || [])
+      total += settlementPiasters(adv, 'deduction',
+        { nonLegacy: true, billingId, excludeSettlementId });
+    return total;
+  }
+  /* تجميع الدفعات تحت الحساب (26.0.1): دفعة مقدمة/تحت الحساب
+   * غير مربوطة بمستخلص بعينه لا تختفي؛ تتوزع بالترتيب الزمني
+   * على أقدم مستخلص/فاتورة مفتوح لنفس الجهة والمشروع، ولو لسه
+   * مفيش مستخلص تفضل محفوظة في رصيد الجهة وتسوّي أول مستخلص
+   * ييجي بعدها. كل جنيه يتوزع مرة واحدة فقط، والمصروف المباشر
+   * لا يدخل التجميع. خصم سلفة مورد/مقاول غير المربوط يعامل
+   * بنفس الطريقة. */
+  function billingPoolAllocations(state, opts) {
+    opts = opts || {};
+    const billings = [...((state && state.billings) || [])]
+      .filter(b => b && b.status !== 'rejected' && !b.archived)
+      .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) ||
+        String(a.id || '').localeCompare(String(b.id || '')));
+    const capacity = new Map();
+    for (const b of billings) {
+      const baseline = opts.ignoreBaseline ? 0 : billingBaselinePiasters(state, b);
+      const linked = billingAllocationsPiasters(state, b.id, opts.excludeTxId) +
+        billingDeductionPiasters(state, b.id, opts.excludeSettlementId);
+      capacity.set(b.id, Math.max(0,
+        Math.max(0, toPiasters(billingNetOf(b))) - baseline - linked));
+    }
+    const sources = [];
+    for (const tx of activeTx(state || {})) {
+      if (opts.excludeTxId && tx.id === opts.excludeTxId) continue;
+      if (tx.kind !== 'receipt' && tx.kind !== 'payment') continue;
+      for (const al of tx.allocations || []) {
+        if (al.billingId || !al.partyId) continue;
+        if (allocationIsDirect(state, tx, al)) continue;
+        const amt = toPiasters(al.amount);
+        if (!(amt > 0)) continue;
+        sources.push({ date: tx.date || '', id: tx.id || '',
+          kind: tx.kind, partyId: al.partyId,
+          projectId: al.projectId || null, amount: amt });
+      }
+    }
+    for (const adv of (state && state.advances) || []) {
+      for (const st of advanceSettlementsRaw(adv)) {
+        if (opts.excludeSettlementId && st.id === opts.excludeSettlementId) continue;
+        if (st.billingId || !deductionIsBillingSettlement(state, adv, st)) continue;
+        const amt = toPiasters(st.amount);
+        if (!(amt > 0)) continue;
+        sources.push({ date: st.date || adv.date || '', id: st.id || adv.id || '',
+          kind: 'payment', partyId: adv.partyId,
+          projectId: st.projectId || adv.projectId || null, amount: amt });
+      }
+    }
+    sources.sort((a, b) => String(a.date).localeCompare(String(b.date)) ||
+      String(a.id).localeCompare(String(b.id)));
+    const allocated = new Map();
+    for (const src of sources) {
+      let left = src.amount;
+      for (const b of billings) {
+        if (left <= 0) break;
+        const wantKind = b.kind === 'client_cert' ? 'receipt' : 'payment';
+        if (src.kind !== wantKind || src.partyId !== b.partyId) continue;
+        if (src.projectId && b.projectId && src.projectId !== b.projectId) continue;
+        const room = capacity.get(b.id) || 0;
+        if (!(room > 0)) continue;
+        const take = Math.min(left, room);
+        allocated.set(b.id, (allocated.get(b.id) || 0) + take);
+        capacity.set(b.id, room - take);
+        left -= take;
+      }
+    }
+    return allocated;
+  }
+  function billingPoolPiasters(state, billing, excludeTxId) {
+    if (!billing) return 0;
+    return billingPoolAllocations(state, { excludeTxId }).get(billing.id) || 0;
+  }
+  function billingPaidPiasters(state, billing, excludeTxId) {
+    if (!billing) return 0;
+    const net = Math.max(0, toPiasters(billingNetOf(billing)));
+    const linked = billingAllocationsPiasters(state, billing.id, excludeTxId) +
+      billingDeductionPiasters(state, billing.id);
+    const pool = billingPoolPiasters(state, billing, excludeTxId);
+    let total;
+    if (billing.legacyPaidBaseline !== undefined &&
+        billing.legacyPaidBaseline !== null) {
+      total = billingBaselinePiasters(state, billing) + linked + pool;
+    } else {
+      const legacy = Math.max(0, toPiasters(billing.paid));
+      total = Math.max(legacy, linked + pool);
+    }
+    return Math.min(net, Math.max(0, total));
+  }
+  const billingPaid = (state, billing) => fromPiasters(billingPaidPiasters(state, billing));
   const billingRemaining = (state, billing) =>
-    money(billingNetOf(billing) - billingPaid(state, billing));
+    fromPiasters(Math.max(0, toPiasters(billingNetOf(billing)) -
+      billingPaidPiasters(state, billing)));
+  /* حالة مشتقة لا تخفي متبقيًا: paid اليدوية مع متبقٍ ترجع
+   * partial/open، والمكتمل فعلًا يبقى paid. المرفوض/المؤرشف كما هو. */
+  function billingStatusOf(state, billing) {
+    if (!billing) return 'open';
+    if (billing.status === 'rejected') return 'rejected';
+    if (billing.archived) return billing.status || 'open';
+    const net = toPiasters(billingNetOf(billing));
+    const paid = billingPaidPiasters(state, billing);
+    if (net > 0 && paid >= net) return 'paid';
+    if (billing.status === 'paid' || billing.status === 'partial')
+      return paid > 0 ? 'partial' : 'open';
+    return billing.status || (paid > 0 ? 'partial' : 'open');
+  }
+  /* تطبيع مستخلص في مكانه: baseline ثابت، وpaid وحالته متزامنان
+   * مع المصدر الواحد. لا يمس أرقام المستخلص نفسه. */
+  function normalizeBilling(state, billing) {
+    if (!billing || typeof billing !== 'object') return billing;
+    billing.legacyPaidBaseline = billingLegacyBaseline(state, billing);
+    billing.paid = billingPaid(state, billing);
+    billing.status = billingStatusOf(state, billing);
+    return billing;
+  }
+  /* تطبيع شيك: ربطه بالمستخلص يملأ الجهة/المشروع الناقصين منه */
+  function normalizeCheck(state, check) {
+    if (!check || typeof check !== 'object') return check;
+    check.billingId = check.billingId || null;
+    check.direction = check.direction === 'in' ? 'in' : 'out';
+    check.status = check.status || 'pending';
+    const billing = check.billingId && state ? byId(state.billings, check.billingId) : null;
+    if (billing) {
+      if (!check.partyId) check.partyId = billing.partyId || null;
+      if (!check.projectId) check.projectId = billing.projectId || null;
+    }
+    check.partyId = check.partyId || null;
+    check.projectId = check.projectId || null;
+    check.accountId = check.accountId || null;
+    return check;
+  }
+  /* ترحيل v26 للحالة كلها في مكانها (أول فتح/استيراد): سلف قديمة
+   * بلا حركة خزينة رجعية، وbaseline للمستخلصات، وربط الشيكات.
+   * idempotent: تشغيله مرتين لا يغير الأرقام. */
+  function normalizeStateV26(state) {
+    if (!state || typeof state !== 'object') return state;
+    for (const adv of state.advances || []) normalizeAdvance(adv);
+    /* baseline القديم هو الجزء الذي لا تمثله سندات مربوطة ولا
+     * دفعات تحت الحساب ستتوزع على المستخلص نفسه، حتى لا يعد
+     * نفس الجنيه مرتين بعد تفعيل تجميع الدفعات في 26.0.1. */
+    const poolAllocations = billingPoolAllocations(state, { ignoreBaseline: true });
+    const orderedBillings = [...(state.billings || [])].sort((a, b) =>
+      String(a.date || '').localeCompare(String(b.date || '')) ||
+      String(a.id || '').localeCompare(String(b.id || '')));
+    for (const b of orderedBillings) {
+      if (b.legacyPaidBaseline === undefined || b.legacyPaidBaseline === null) {
+        const legacy = Math.max(0, toPiasters(b.paid));
+        const linked = billingAllocationsPiasters(state, b.id) +
+          billingDeductionPiasters(state, b.id);
+        const pool = poolAllocations.get(b.id) || 0;
+        b.legacyPaidBaseline = fromPiasters(Math.max(0, legacy - linked - pool));
+      }
+      normalizeBilling(state, b);
+    }
+    for (const c of state.checks || []) normalizeCheck(state, c);
+    return state;
+  }
 
-  /* ---------- أرصدة الحسابات المالية (خزينة/بنك/محفظة) ---------- */
   function accountMovements(state, accountId) {
     let inn = 0, out = 0;
     for (const tx of activeTx(state)) {
@@ -166,6 +560,18 @@
         else if (tx.kind === 'transfer') {
           if (line.dir === 'in') inn += amt; else out += amt;
         }
+      }
+    }
+    /* سلف v26: الجديدة cashPosted تنقص حسابها مرة، ورد النقدي
+     * من عهدة يزيد حساب التسوية. القديمة والتسويات غير النقدية
+     * (مصروف/خصم) لا تحرك الخزينة. */
+    for (const adv of (state && state.advances) || []) {
+      if (advanceCashPosted(adv) && adv.accountId === accountId)
+        out += toPiasters(adv.amount);
+      for (const st of advanceSettlementsRaw(adv)) {
+        if (st.type !== 'cash_return' || st.legacySettlement) continue;
+        if ((st.accountId || adv.accountId) === accountId)
+          inn += toPiasters(st.amount);
       }
     }
     return { in: fromPiasters(inn), out: fromPiasters(out) };
@@ -241,11 +647,6 @@
     .filter(l => !tx || tx.kind !== 'transfer' || l.dir !== 'in')
     .reduce((sum, l) => sum + lineEgpAmount(state, l), 0));
 
-  /* ---------- أرصدة الجهات ----------
-   * partyBalance موجب = لينا عنده (عميل مديون لنا)
-   * سالب = علينا له (مورد/مقاول له مستحق)
-   * openingBalance: للعميل موجب يعني لينا عنده، وللمورد/المقاول موجب يعني علينا له.
-   */
   function partyBalance(state, partyId) {
     const party = byId(state.parties, partyId);
     if (!party) return 0;
@@ -254,43 +655,68 @@
     // العميل والموظف/المهندس: رصيد أول المدة = اللي لينا عنده (للموظف: سلفة/عهدة قديمة عليه)
     bal += (party.kind === 'client' || party.kind === 'employee' || party.kind === 'worker') ? opening : -opening;
 
-    // مستخلصات/فواتير: مستخلص عميل يزود اللي لينا، فاتورة مورد/مستخلص مقاول يزود اللي علينا
+    // مستخلصات/فواتير: مستخلص عميل يزود اللي لينا، فاتورة مورد/مستخلص مقاول يزود اللي علينا.
+    // المدفوع القديم baseline يدخل بنفس اتجاه سندات السداد حتى يبقى
+    // صافي المستخلص = الاحتجاز + المتبقي من billingRemaining نفسه.
     for (const b of state.billings || []) {
       if (b.partyId !== partyId || b.status === 'rejected') continue;
       const net = toPiasters(b.net != null ? b.net : (b.gross || 0));
-      // الاحتجاز مستحق مؤجل: لينا عند العميل / علينا للمقاول والمورد،
-      // واسترداده بسند قبض/صرف بينقّص الرصيد لحد ما يتصفّر (v12)
       const ret = toPiasters(b.retention || 0);
-      bal += b.kind === 'client_cert' ? (net + ret) : -(net + ret);
+      const baseline = billingBaselinePiasters(state, b);
+      bal += b.kind === 'client_cert' ? (net + ret - baseline) : -(net + ret) + baseline;
     }
-    // حركات نقدية: قبض من عميل ينقص اللي لينا، صرف لمورد ينقص اللي علينا (يزود الرصيد نحو الصفر)
+    // حركات نقدية: قبض من عميل ينقص اللي لينا، صرف لمورد ينقص اللي علينا
     for (const tx of activeTx(state)) {
       for (const al of tx.allocations || []) {
         if (al.partyId !== partyId) continue;
+        if (allocationIsDirect(state, tx, al)) continue;
         const amt = toPiasters(al.amount);
         if (tx.kind === 'receipt') bal -= amt;
         else if (tx.kind === 'payment') bal += amt;
       }
     }
-    // سلف: سلفة لمقاول/موظف = لينا عنده لحد ما تتسوى
+    /* سلف: العهدة المفتوحة لينا عند الشخص. تسوية المصروف أو الرد
+     * النقدي تنقصها، أما الخصم من مستحقه فينقص العهدة والمستحق
+     * معًا فصافي رصيده لا يقفز لحظة الخصم (إضافة الخصم مرة تانية
+     * هنا هي مقابل نقص المستحق، لا ازدواج). التسوية القديمة
+     * legacySettlement لا تضيف شيئًا حتى لا يتغير رصيد v25. */
     for (const adv of state.advances || []) {
       if (adv.partyId !== partyId) continue;
-      bal += toPiasters(adv.amount) - settledPiasters(adv);
+      bal += advanceOpenPiasters(adv);
     }
+    bal += deductionAddBackPiasters(state, partyId);
     return fromPiasters(bal);
   }
 
   /* ---------- ملخص مشروع ---------- */
   function projectSummary(state, projectId) {
     const project = byId(state.projects, projectId) || {};
-    let received = 0, paid = 0;
+    let received = 0, paid = 0, cashReceived = 0, cashPaid = 0;
     for (const tx of activeTx(state)) {
       for (const al of tx.allocations || []) {
         if (al.projectId !== projectId) continue;
-        if (tx.kind === 'receipt') received += toPiasters(al.amount);
-        else if (tx.kind === 'payment') paid += toPiasters(al.amount);
+        if (tx.kind === 'receipt') { received += toPiasters(al.amount); cashReceived += toPiasters(al.amount); }
+        else if (tx.kind === 'payment') { paid += toPiasters(al.amount); cashPaid += toPiasters(al.amount); }
       }
     }
+    /* مدفوع/مقبوض قديم baseline وتسويات سلف غير نقدية على المشروع
+     * من نفس مصادر billingPaid والعهد: المصروف تكلفة/مدفوع،
+     * والخصم سداد مستحق بلا نقدية (يدخل المدفوع مرة واحدة حتى
+     * لا تنقص التكلفة ولا تتكرر). الرد النقدي والقديم لا يدخلان. */
+    let legacyReceived = 0, legacyPaid = 0, advanceExpense = 0, advanceDeduction = 0;
+    for (const b of state.billings || []) {
+      if (b.projectId !== projectId || b.status === 'rejected') continue;
+      if (b.kind === 'client_cert') legacyReceived += billingBaselinePiasters(state, b);
+      else legacyPaid += billingBaselinePiasters(state, b);
+    }
+    for (const adv of state.advances || []) {
+      advanceExpense += settlementPiasters(adv, 'expense',
+        { nonLegacy: true, projectId });
+      advanceDeduction += settlementPiasters(adv, 'deduction',
+        { nonLegacy: true, projectId });
+    }
+    received += legacyReceived;
+    paid += legacyPaid + advanceExpense + advanceDeduction;
     // علينا في المشروع: فواتير ومستخلصات موردين/مقاولين ناقص المدفوع الفعلي لكل واحد
     // (المشتق من تخصيصات السندات، أو قيمة paid القديمة كـfallback — شوف billingPaid)
     let owed = 0, certIn = 0;
@@ -299,6 +725,7 @@
       if (b.kind === 'client_cert') certIn += toPiasters(billingNetOf(b));
       else owed += toPiasters(Math.max(0, billingRemaining(state, b)));
     }
+    owed += extraPayablePiasters(state, todayStr(), projectId);
     const plannedCost = (state.budgets || [])
       .filter(b => b.projectId === projectId)
       .reduce((s, b) => s + toPiasters(b.planned), 0);
@@ -308,7 +735,8 @@
      * ودفع المورد لمواد المخزن لا يُخصّص على مشروع (validateVoucher
      * يمنعه) عشان التكلفة ما تتحسبش مرتين. */
     const materialsCost = toPiasters(projectMaterialsCost(state, projectId));
-    const actualCost = paid + materialsCost;
+    const accrued = accruedProjectCostPiasters(state, projectId, todayStr());
+    const actualCost = paid + materialsCost + accrued.total;
     // قيمة المشروع من المقايسة + أوامر التغيير المعتمدة لو فيه مقايسة (v12)،
     // وإلا قيمة العقد المكتوبة زي ما هي (بيانات قديمة)
     const contractValue = toPiasters(projectContractValue(state, project));
@@ -317,14 +745,23 @@
       contractValue: fromPiasters(contractValue),
       received: fromPiasters(received),
       paid: fromPiasters(paid),
+      cashReceived: fromPiasters(cashReceived),
+      cashPaid: fromPiasters(cashPaid),
+      legacyReceived: fromPiasters(legacyReceived),
+      legacyPaid: fromPiasters(legacyPaid),
+      advanceExpenseSettlements: fromPiasters(advanceExpense),
+      advanceDeductionSettlements: fromPiasters(advanceDeduction),
       owed: fromPiasters(owed),
       remaining: fromPiasters(Math.max(0, contractValue - received)),
       certified: fromPiasters(certIn),
       plannedCost: fromPiasters(plannedCost),
       materialsCost: fromPiasters(materialsCost),
+      accruedLaborCost: fromPiasters(accrued.labor),
+      accruedRecurringCost: fromPiasters(accrued.recurring),
       actualCost: fromPiasters(actualCost),
       expectedProfit: fromPiasters(contractValue - Math.max(plannedCost, actualCost)),
       net: fromPiasters(received - paid),
+      cashNet: fromPiasters(cashReceived - cashPaid),
       boqTotal: boqTotal(state, projectId),
       executedValue: boqProgress(state, projectId).executedValue,
       remainingBoqValue: boqProgress(state, projectId).remainingValue,
@@ -489,21 +926,30 @@
         const groups = new Map();
         for (const al of tx.allocations || []) {
           let inn = 0, out = 0;
+          const nature = allocationNature(state, tx, al);
           if (sel.type === 'party') {
             if (al.partyId !== sel.id) continue;
-            // قبض من الجهة ينقص اللي لينا، صرف لها ينقص اللي علينا (نفس اتجاهات partyBalance)
-            if (tx.kind === 'receipt') out = toPiasters(al.amount);
+            /* المصروف/الإيراد المباشر يظهر في كشف الجهة للمراجعة
+             * لكن بصافي صفر على رصيدها؛ والدفعة تحت الحساب فقط
+             * هي التي تحرك الرصيد. */
+            if (nature === 'direct') { inn = 0; out = 0; }
+            else if (tx.kind === 'receipt') out = toPiasters(al.amount);
             else if (tx.kind === 'payment') inn = toPiasters(al.amount);
             else continue;
           } else { // مشروع
             if (al.projectId !== sel.id) continue;
-            if (tx.kind === 'receipt') out = toPiasters(al.amount);
-            else if (tx.kind === 'payment' && al.partyId) inn = toPiasters(al.amount);
+            if (nature === 'direct') {
+              if (tx.kind === 'receipt') inn = toPiasters(al.amount);
+              else if (tx.kind === 'payment') out = toPiasters(al.amount);
+              else continue;
+            } else if (tx.kind === 'receipt') out = toPiasters(al.amount);
+            else if (tx.kind === 'payment') inn = toPiasters(al.amount);
             else continue;
           }
-          const key = sel.type === 'party' ? (al.projectId || '') : (al.partyId || '');
+          const key = (sel.type === 'party' ? (al.projectId || '') : (al.partyId || '')) +
+            '|' + nature;
           if (!groups.has(key)) groups.set(key, {
-            inn: 0, out: 0, categories: new Set(),
+            inn: 0, out: 0, categories: new Set(), nature,
             projectId: sel.type === 'party' ? (al.projectId || null) : sel.id,
             partyId: sel.type === 'party' ? sel.id : (al.partyId || null)
           });
@@ -516,10 +962,40 @@
             date: tx.date, voucherNo: tx.voucherNo, kind: tx.kind,
             description: tx.description || '', responsible: tx.responsible || '',
             category: [...g.categories].join('، ') || tx.category || '',
+            nature: g.nature,
             in: fromPiasters(g.inn), out: fromPiasters(g.out)
           }, projectRef(state, g.projectId), partyRef(state, g.partyId)));
         }
       }
+    }
+    if (sel.type === 'account') {
+      /* سلف v26 النقدية في كشف الحساب من نفس مصدر accountBalance:
+       * صرف العهدة منصرف، والرد النقدي وارد، والقديمة بلا سطر. */
+      for (const adv of state.advances || []) {
+        const party = byId(state.parties, adv.partyId);
+        if (advanceCashPosted(adv) && adv.accountId === sel.id) rows.push(Object.assign({
+          date: adv.date, voucherNo: adv.voucherNo || '', kind: 'advance',
+          description: 'سلفة / عهدة لـ' + ((party && party.name) || '') +
+            (adv.purpose ? ' — ' + adv.purpose : ''),
+          responsible: '', category: 'سلف وعهد',
+          in: 0, out: money(adv.amount)
+        }, projectRef(state, adv.projectId || null), partyRef(state, adv.partyId || null)));
+        for (const st of advanceSettlementsRaw(adv)) {
+          if (st.type !== 'cash_return' || st.legacySettlement) continue;
+          if ((st.accountId || adv.accountId) !== sel.id) continue;
+          rows.push(Object.assign({
+            date: st.date || adv.date, voucherNo: adv.voucherNo || '',
+            kind: 'advance_settlement',
+            description: 'رد نقدي من عهدة ' + ((party && party.name) || '') +
+              (st.notes ? ' — ' + st.notes : ''),
+            responsible: '', category: st.category || 'سلف وعهد',
+            in: money(st.amount), out: 0
+          }, projectRef(state, st.projectId || adv.projectId || null),
+             partyRef(state, adv.partyId || null)));
+        }
+      }
+      rows.sort((a, b) => String(a.date).localeCompare(String(b.date)) ||
+        String(a.voucherNo).localeCompare(String(b.voucherNo)));
     }
     if (sel.type !== 'account') {
       for (const b of state.billings || []) {
@@ -549,6 +1025,19 @@
           ...projectRef(state, b.projectId || null),
           ...partyRef(state, b.partyId || null)
         });
+        const baseline = billingLegacyBaseline(state, b);
+        if (baseline > 0) rows.push({
+          date: b.date, voucherNo: b.number || '', kind: 'legacy_paid',
+          description: b.kind === 'client_cert'
+            ? 'مقبوض سابق من المستخلص (قبل سندات البرنامج)'
+            : 'مدفوع سابق من المستخلص / الفاتورة (قبل سندات البرنامج)',
+          responsible: '', category: 'مدفوع سابق',
+          in: b.kind === 'client_cert' ? 0 : baseline,
+          out: b.kind === 'client_cert' ? baseline : 0,
+          dueDate: null,
+          ...projectRef(state, b.projectId || null),
+          ...partyRef(state, b.partyId || null)
+        });
       }
       if (sel.type === 'project') {
         // صرف المواد من المخزن تكلفة على المشروع (منصرف) ومرتجعها
@@ -572,8 +1061,37 @@
           });
         }
       }
+      if (sel.type === 'project') {
+        /* تسويات سلف على المشروع: المصروف تكلفة منصرفة، والخصم
+         * سداد مستحق وارد في كشف المستحقات — نفس معادلة
+         * projectBalance حتى يفضل آخر صف مساويًا له. */
+        for (const adv of state.advances || []) {
+          for (const st of advanceSettlementsRaw(adv)) {
+            if (st.legacySettlement) continue;
+            if ((st.projectId || adv.projectId || null) !== sel.id) continue;
+            if (st.type !== 'expense' && st.type !== 'deduction') continue;
+            const party = byId(state.parties, adv.partyId);
+            rows.push({
+              date: st.date || adv.date, voucherNo: adv.voucherNo || '',
+              kind: 'advance_settlement',
+              description: (st.type === 'expense'
+                ? 'مصروف من عهدة ' : 'خصم من مستحق ') +
+                ((party && party.name) || '') +
+                (st.notes ? ' — ' + st.notes : ''),
+              responsible: '', category: st.category || 'سلف وعهد',
+              in: st.type === 'deduction' &&
+                deductionIsBillingSettlement(state, adv, st) ? money(st.amount) : 0,
+              out: st.type === 'expense' || (st.type === 'deduction' &&
+                !deductionIsBillingSettlement(state, adv, st)) ? money(st.amount) : 0,
+              dueDate: null,
+              ...projectRef(state, sel.id),
+              ...partyRef(state, adv.partyId || null)
+            });
+          }
+        }
+      }
       if (sel.type === 'party') {
-        // السلفة/العهدة سطر وارد بمبلغها كله، وتسويتها سطر منصرف
+        // السلفة/العهدة سطر وارد بمبلغها كله، وكل تسوية بسطرها
         // بمبلغ التسوية (جزئية أو كاملة) — الصافي هو الباقي عليه،
         // ورصيد آخر صف يفضل مساويًا partyBalance دائمًا.
         for (const adv of state.advances || []) {
@@ -587,17 +1105,48 @@
             ...projectRef(state, adv.projectId || null),
             ...partyRef(state, adv.partyId || null)
           });
-          const settled = settledValue(adv);
-          if (settled > 0) rows.push({
-            date: adv.settledDate || adv.date, voucherNo: adv.voucherNo || '',
-            kind: 'advance_settlement',
-            description: (isSettledAdvance(adv) ? 'تسوية كاملة' : 'تسوية جزئية') +
-              ' لسلفة / عهدة' + purpose,
-            responsible: '', category: 'سلف وعهد',
-            in: 0, out: settled, dueDate: null,
-            ...projectRef(state, adv.projectId || null),
-            ...partyRef(state, adv.partyId || null)
-          });
+          const settlements = advanceSettlementsRaw(adv);
+          if (settlements.length) {
+            for (const st of settlements) {
+              const label = st.legacySettlement ? 'تسوية سابقة لسلفة / عهدة'
+                : st.type === 'cash_return' ? 'رد نقدي من عهدة'
+                : st.type === 'deduction' ? 'تسوية عهدة بالخصم من المستحق'
+                : 'تسوية عهدة بمصروف';
+              rows.push({
+                date: st.date || adv.settledDate || adv.date,
+                voucherNo: adv.voucherNo || '', kind: 'advance_settlement',
+                description: label + purpose + (st.notes ? ' — ' + st.notes : ''),
+                responsible: '', category: st.category || 'سلف وعهد',
+                in: 0, out: money(st.amount), dueDate: null,
+                ...projectRef(state, st.projectId || adv.projectId || null),
+                ...partyRef(state, adv.partyId || null)
+              });
+              /* الخصم ينقص المستحق كمان: سطر وارد مقابل حتى يفضل
+               * آخر صف مساويًا partyBalance ولا يقفز الرصيد. */
+              if (st.type === 'deduction' && !st.legacySettlement &&
+                  deductionIsBillingSettlement(state, adv, st)) rows.push({
+                date: st.date || adv.settledDate || adv.date,
+                voucherNo: adv.voucherNo || '', kind: 'advance_deduction',
+                description: 'خصم من مستحق مقابل عهدة' + purpose,
+                responsible: '', category: st.category || 'سلف وعهد',
+                in: money(st.amount), out: 0, dueDate: null,
+                ...projectRef(state, st.projectId || adv.projectId || null),
+                ...partyRef(state, adv.partyId || null)
+              });
+            }
+          } else {
+            const settled = settledValue(adv);
+            if (settled > 0) rows.push({
+              date: adv.settledDate || adv.date, voucherNo: adv.voucherNo || '',
+              kind: 'advance_settlement',
+              description: (isSettledAdvance(adv) ? 'تسوية كاملة' : 'تسوية جزئية') +
+                ' لسلفة / عهدة' + purpose,
+              responsible: '', category: 'سلف وعهد',
+              in: 0, out: settled, dueDate: null,
+              ...projectRef(state, adv.projectId || null),
+              ...partyRef(state, adv.partyId || null)
+            });
+          }
         }
       }
       rows.sort((a, b) => String(a.date).localeCompare(String(b.date)) ||
@@ -619,26 +1168,40 @@
     };
   }
 
-  /* الرصيد الرسمي للمشروع في كشف المستحقات (نفس معادلة كشف حساب المشروع) */
+  /* الرصيد الرسمي للمشروع في كشف المستحقات (نفس معادلة كشف حساب
+   * المشروع): مستخلصات واحتجاز ومدفوع سابق baseline وسندات ومواد
+   * مخزن وتسويات سلف (مصروف تكلفة وخصم سداد مستحق). */
   function projectBalance(state, projectId) {
     let bal = 0;
     for (const b of state.billings || []) {
       if (b.projectId !== projectId || b.status === 'rejected') continue;
       const net = toPiasters(billingNetOf(b)) + toPiasters(b.retention || 0);
-      bal += b.kind === 'client_cert' ? net : -net;
+      const baseline = billingBaselinePiasters(state, b);
+      bal += b.kind === 'client_cert' ? (net - baseline) : -(net) + baseline;
     }
     for (const tx of activeTx(state)) {
       for (const al of tx.allocations || []) {
         if (al.projectId !== projectId) continue;
-        if (tx.kind === 'receipt') bal -= toPiasters(al.amount);
-        else if (tx.kind === 'payment' && al.partyId) bal += toPiasters(al.amount);
+        const amt = toPiasters(al.amount);
+        if (allocationIsDirect(state, tx, al)) {
+          if (tx.kind === 'receipt') bal += amt;
+          else if (tx.kind === 'payment') bal -= amt;
+        } else if (tx.kind === 'receipt') bal -= amt;
+        else if (tx.kind === 'payment') bal += amt;
       }
     }
-    // مواد مصروفة من المخزن صافية (صرف − مرتجع) تكلفة على المشروع (v14)
     bal -= toPiasters(projectMaterialsCost(state, projectId));
+    for (const adv of state.advances || []) {
+      bal -= settlementPiasters(adv, 'expense', { nonLegacy: true, projectId });
+      for (const st of advanceSettlementsRaw(adv)) {
+        if (st.type !== 'deduction' || st.legacySettlement) continue;
+        if ((st.projectId || adv.projectId || null) !== projectId) continue;
+        bal += deductionIsBillingSettlement(state, adv, st)
+          ? toPiasters(st.amount) : -toPiasters(st.amount);
+      }
+    }
     return fromPiasters(bal);
   }
-
 
   /* ---------- كشف حساب خزينة/بنك/محفظة بفترة (v17) ----------
    * مصدر واحد مع accountBalance: رصيد أول الفترة = الافتتاحي +
@@ -689,16 +1252,10 @@
     const partyId = opts.partyId || '';
     const kind = opts.kind || '';
     const filtered = !!(projectId || partyId || kind);
-    const openingAccount = toPiasters(acc ? acc.openingBalance : 0);
-    let bal = openingAccount;
-    let opening = null;
-    let totIn = 0, totOut = 0, hiddenIn = 0, hiddenOut = 0;
-    const rows = [];
-    const txs = activeTx(state).slice().sort((a, b) =>
-      String(a.date).localeCompare(String(b.date)) ||
-      String(a.voucherNo).localeCompare(String(b.voucherNo)) ||
-      String(a.id).localeCompare(String(b.id)));
-    for (const tx of txs) {
+    /* أحداث الحساب من مصدر واحد: أسطر السندات + سلف نقدية وردها.
+     * opening + (totalIn-totalOut) + hiddenNet = closing دائمًا. */
+    const events = [];
+    for (const tx of activeTx(state)) {
       let inn = 0, out = 0; const methods = [];
       for (const line of tx.lines || []) {
         if (line.accountId !== accountId) continue;
@@ -709,30 +1266,77 @@
         if (line.method && !methods.includes(line.method)) methods.push(line.method);
       }
       if (!inn && !out) continue;
-      const date = String(tx.date || '').slice(0, 10);
-      if (from && date < from) { bal += inn - out; continue; }
-      if (opening === null) opening = bal;
-      if (to && date > to) break;
-      bal += inn - out;
       const allocs = tx.allocations || [];
-      const partyIds = [...new Set(allocs.map(a => a.partyId).filter(Boolean))];
-      const projectIds = [...new Set(allocs.map(a => a.projectId).filter(Boolean))];
-      const kindOk = !kind || tx.kind === kind ||
-        (kind === 'in' && inn > 0) || (kind === 'out' && out > 0) ||
-        (kind === 'owner' && (tx.kind === 'owner_in' || tx.kind === 'owner_out'));
-      const show = kindOk &&
-        (!projectId || projectIds.includes(projectId)) &&
-        (!partyId || partyIds.includes(partyId));
-      if (!show) { hiddenIn += inn; hiddenOut += out; continue; }
-      totIn += inn; totOut += out;
-      rows.push({
+      events.push({
         id: tx.id, date: tx.date, voucherNo: tx.voucherNo || '', kind: tx.kind,
         description: tx.description || '', responsible: tx.responsible || '',
         category: tx.category || '', methods,
-        partyIds, projectIds,
-        partyNames: partyIds.map(id => (byId(state.parties, id) || {}).name || '').filter(Boolean),
-        projectNames: projectIds.map(id => (byId(state.projects, id) || {}).name || '').filter(Boolean),
-        in: fromPiasters(inn), out: fromPiasters(out), balance: fromPiasters(bal)
+        partyIds: [...new Set(allocs.map(a => a.partyId).filter(Boolean))],
+        projectIds: [...new Set(allocs.map(a => a.projectId).filter(Boolean))],
+        inn, out
+      });
+    }
+    for (const adv of state.advances || []) {
+      const party = byId(state.parties, adv.partyId);
+      if (advanceCashPosted(adv) && adv.accountId === accountId) events.push({
+        id: adv.id, date: adv.date, voucherNo: adv.voucherNo || '', kind: 'advance',
+        description: 'سلفة / عهدة لـ' + ((party && party.name) || '') +
+          (adv.purpose ? ' — ' + adv.purpose : ''),
+        responsible: '', category: 'سلف وعهد',
+        methods: adv.paymentMethod ? [adv.paymentMethod] : [],
+        partyIds: adv.partyId ? [adv.partyId] : [],
+        projectIds: adv.projectId ? [adv.projectId] : [],
+        inn: 0, out: toPiasters(adv.amount)
+      });
+      for (const st of advanceSettlementsRaw(adv)) {
+        if (st.type !== 'cash_return' || st.legacySettlement) continue;
+        if ((st.accountId || adv.accountId) !== accountId) continue;
+        events.push({
+          id: st.id || adv.id, advanceId: adv.id,
+          date: st.date || adv.date, voucherNo: adv.voucherNo || '',
+          kind: 'advance_settlement',
+          description: 'رد نقدي من عهدة ' + ((party && party.name) || '') +
+            (st.notes ? ' — ' + st.notes : ''),
+          responsible: '', category: st.category || 'سلف وعهد',
+          methods: st.paymentMethod ? [st.paymentMethod] : [],
+          partyIds: adv.partyId ? [adv.partyId] : [],
+          projectIds: (st.projectId || adv.projectId) ? [st.projectId || adv.projectId] : [],
+          inn: toPiasters(st.amount), out: 0
+        });
+      }
+    }
+    events.sort((a, b) => String(a.date).localeCompare(String(b.date)) ||
+      String(a.voucherNo).localeCompare(String(b.voucherNo)) ||
+      String(a.id).localeCompare(String(b.id)));
+    let bal = toPiasters(acc ? acc.openingBalance : 0);
+    let opening = null;
+    let totIn = 0, totOut = 0, hiddenIn = 0, hiddenOut = 0;
+    const rows = [];
+    for (const ev of events) {
+      const date = String(ev.date || '').slice(0, 10);
+      if (from && date < from) { bal += ev.inn - ev.out; continue; }
+      if (opening === null) opening = bal;
+      if (to && date > to) break;
+      bal += ev.inn - ev.out;
+      const kindOk = !kind || ev.kind === kind ||
+        (kind === 'in' && ev.inn > 0) || (kind === 'out' && ev.out > 0) ||
+        (kind === 'owner' && (ev.kind === 'owner_in' || ev.kind === 'owner_out')) ||
+        (kind === 'advance' && (ev.kind === 'advance' || ev.kind === 'advance_settlement'));
+      const show = kindOk &&
+        (!projectId || ev.projectIds.includes(projectId)) &&
+        (!partyId || ev.partyIds.includes(partyId));
+      if (!show) { hiddenIn += ev.inn; hiddenOut += ev.out; continue; }
+      totIn += ev.inn; totOut += ev.out;
+      rows.push({
+        id: ev.id, advanceId: ev.advanceId || null, date: ev.date,
+        voucherNo: ev.voucherNo, kind: ev.kind,
+        description: ev.description, responsible: ev.responsible,
+        category: ev.category, methods: ev.methods,
+        partyIds: ev.partyIds, projectIds: ev.projectIds,
+        partyNames: ev.partyIds.map(id => (byId(state.parties, id) || {}).name || '').filter(Boolean),
+        projectNames: ev.projectIds.map(id => (byId(state.projects, id) || {}).name || '').filter(Boolean),
+        in: fromPiasters(ev.inn), out: fromPiasters(ev.out),
+        balance: fromPiasters(bal)
       });
     }
     if (opening === null) opening = bal;
@@ -771,6 +1375,23 @@
         else { out += amt; byMethod[m].out += amt; }
       }
     }
+    /* سلف نقدية وردها داخل/خارج الفترة بطريقة دفعها، بلا ازدواج
+     * لأنها ليست سندات. المصروف والخصم غير نقديين فلا يدخلان. */
+    for (const adv of state.advances || []) {
+      const addCash = (date, amt, method, isIn) => {
+        if (periodKey(date, period) !== key || !(amt > 0)) return;
+        const m = method || 'cash';
+        byMethod[m] = byMethod[m] || { in: 0, out: 0 };
+        if (isIn) { inn += amt; byMethod[m].in += amt; }
+        else { out += amt; byMethod[m].out += amt; }
+      };
+      if (advanceCashPosted(adv))
+        addCash(adv.date, toPiasters(adv.amount), adv.paymentMethod, false);
+      for (const st of advanceSettlementsRaw(adv))
+        if (st.type === 'cash_return' && !st.legacySettlement)
+          addCash(st.date || adv.date, toPiasters(st.amount),
+            st.paymentMethod || adv.paymentMethod, true);
+    }
     for (const m of Object.keys(byMethod)) {
       byMethod[m] = { in: fromPiasters(byMethod[m].in), out: fromPiasters(byMethod[m].out) };
     }
@@ -788,6 +1409,16 @@
           const amt = toPiasters(line.amount);
           if (tx.kind === 'receipt' || tx.kind === 'owner_in' || (tx.kind === 'transfer' && line.dir === 'in')) inn += amt;
           else out += amt;
+        }
+      }
+      for (const adv of state.advances || []) {
+        if (advanceCashPosted(adv) && adv.accountId === acc.id &&
+            periodKey(adv.date, period) === key) out += toPiasters(adv.amount);
+        for (const st of advanceSettlementsRaw(adv)) {
+          if (st.type !== 'cash_return' || st.legacySettlement) continue;
+          if ((st.accountId || adv.accountId) !== acc.id) continue;
+          if (periodKey(st.date || adv.date, period) === key)
+            inn += toPiasters(st.amount);
         }
       }
       return {
@@ -808,7 +1439,7 @@
     today = today || todayStr();
     const out = [];
     for (const b of state.billings || []) {
-      if (b.kind !== 'client_cert' || b.status === 'rejected' || b.status === 'paid' || b.archived) continue;
+      if (b.kind !== 'client_cert' || b.status === 'rejected' || b.archived) continue;
       const remaining = billingRemaining(state, b);
       if (remaining <= 0) continue;
       if (!b.dueDate || b.dueDate >= today) continue; // لسه ما استحقش — مش متأخر
@@ -822,37 +1453,175 @@
     return out.sort((a, b) => b.daysLate - a.daysLate || b.amount - a.amount);
   }
 
+  /* شيك مفتوح؟ المرحّل بسند لم يعد التزامًا مستقبليًا، والمغلق
+   * (اتصرف/رجع/اتلغى) كذلك. */
+  const CHECK_CLOSED_STATUS = ['paid', 'cancelled', 'cashed', 'cleared', 'bounced'];
+  const isOpenCheck = (state, c) => !!c &&
+    !CHECK_CLOSED_STATUS.includes(c.status || 'pending') &&
+    !(state && isPosted(state, 'check', c.id));
+  /* الجزء الزائد من شيكات مرتبطة بمستخلصات عن متبقيها: المستخلص
+   * نفسه التزام بمتبقيه، والشيك المرتبط به وسيلة سداده فلا يُعد
+   * مرتين. الزائد فقط (شيك أكبر من المتبقي) التزام إضافي، ويوزع
+   * متبقي المستخلص على شيكاته المرتبطة بترتيب الاستحقاق حتى لا
+   * يغطي شيكان نفس المتبقي مرتين. يرجع Map checkId -> excess. */
+  function linkedCheckExcess(state, direction) {
+    const pool = {};
+    for (const b of state.billings || []) {
+      if (b.status === 'rejected' || b.archived) continue;
+      if (direction === 'out' && b.kind === 'client_cert') continue;
+      if (direction === 'in' && b.kind !== 'client_cert') continue;
+      pool[b.id] = toPiasters(billingRemaining(state, b));
+    }
+    const excess = new Map();
+    const checks = (state.checks || [])
+      .filter(c => c.direction === direction && c.billingId && isOpenCheck(state, c))
+      .slice().sort((a, b) => String(a.dueDate || '9999').localeCompare(String(b.dueDate || '9999')) ||
+        String(a.id).localeCompare(String(b.id)));
+    for (const c of checks) {
+      const amt = toPiasters(c.amount);
+      const covered = Math.min(amt, Math.max(0, pool[c.billingId] || 0));
+      pool[c.billingId] = Math.max(0, (pool[c.billingId] || 0) - covered);
+      excess.set(c.id, amt - covered);
+    }
+    return excess;
+  }
+  /* تكلفة مستحقة لسه ما اترحّلتش: يومية عمال بإجماليها ناقص
+   * خصومات سلف اتسجلت عليها فعلًا، ومصروف دوري جه ميعاده.
+   * عند الترحيل تخرج من هنا وتدخل المدفوع مرة واحدة. */
+  function accruedProjectCostPiasters(state, projectId, today) {
+    today = today || todayStr();
+    let labor = 0, recurring = 0;
+    const deductionPool = [];
+    for (const adv of (state && state.advances) || []) {
+      for (const st of advanceSettlementsRaw(adv)) {
+        if (st.type !== 'deduction' || st.legacySettlement) continue;
+        if (deductionIsBillingSettlement(state, adv, st)) continue;
+        deductionPool.push({ partyId: adv.partyId, date: st.date || adv.date || '',
+          projectId: st.projectId || adv.projectId || null,
+          amount: toPiasters(st.amount), left: toPiasters(st.amount) });
+      }
+    }
+    const rows = [...((state && state.labor) || [])]
+      .filter(r => (r.projectId || null) === projectId &&
+        !activePostingTx(state, 'labor', r.id))
+      .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) ||
+        String(a.id || '').localeCompare(String(b.id || '')));
+    for (const row of rows) {
+      let left = Math.max(0, toPiasters(laborGross(row)));
+      for (const d of deductionPool) {
+        if (left <= 0) break;
+        if (d.projectId !== projectId || !(d.left > 0)) continue;
+        if (row.date && d.date && d.date < row.date) continue;
+        if (row.workerId && d.partyId !== row.workerId) continue;
+        const take = Math.min(left, d.left);
+        d.left -= take; left -= take;
+      }
+      labor += left;
+    }
+    for (const rec of (state && state.recurring) || []) {
+      if ((rec.projectId || null) !== projectId) continue;
+      const info = recurringDueInfo(state, rec, today);
+      if (info.isDue && Number(rec.amount) > 0) recurring += toPiasters(rec.amount);
+    }
+    return { labor, recurring, total: labor + recurring };
+  }
   function obligations(state, today) {
     today = today || todayStr();
     const out = [];
     for (const b of state.billings || []) {
-      if (b.kind === 'client_cert' || b.status === 'rejected' || b.status === 'paid' || b.archived) continue;
+      if (b.kind === 'client_cert' || b.status === 'rejected' || b.archived) continue;
       const remaining = billingRemaining(state, b);
       if (remaining <= 0) continue;
       out.push({
         label: b.kind === 'contractor_cert' ? 'مستخلص مقاول'
           : b.source === 'goods_receipt' ? 'استلام مواد من مورد' : 'فاتورة مورد',
         party: byId(state.parties, b.partyId), project: byId(state.projects, b.projectId),
-        amount: remaining, dueDate: b.dueDate,
+        amount: remaining, dueDate: b.dueDate, billingId: b.id,
         daysLate: b.dueDate ? Math.max(0, daysBetween(b.dueDate, today)) : 0
       });
     }
+    const excess = linkedCheckExcess(state, 'out');
     for (const c of state.checks || []) {
-      if (c.direction !== 'out' || ['paid', 'cancelled', 'cashed', 'cleared', 'bounced'].includes(c.status)) continue;
+      if (c.direction !== 'out' || !isOpenCheck(state, c)) continue;
+      const amount = c.billingId
+        ? fromPiasters(excess.get(c.id) || 0) : money(c.amount);
+      if (!(amount > 0)) continue;
       out.push({
         label: 'شيك صادر ' + (c.checkNo || ''), party: byId(state.parties, c.partyId),
-        project: byId(state.projects, c.projectId), amount: money(c.amount),
-        dueDate: c.dueDate, daysLate: c.dueDate ? Math.max(0, daysBetween(c.dueDate, today)) : 0
+        project: byId(state.projects, c.projectId), amount,
+        dueDate: c.dueDate, checkId: c.id, billingId: c.billingId || null,
+        daysLate: c.dueDate ? Math.max(0, daysBetween(c.dueDate, today)) : 0
+      });
+    }
+    /* يومية عمال لسه ما اترحّلتش ومصروف دوري جه ميعاده ولسه
+     * ما اترحّلش: التزام حقيقي عليا، يدخل الالتزامات و«عليا
+     * كام» و«أقدر أصرف» حتى لا يختفي لحد الترحيل. عند الترحيل
+     * يخرج من هنا ويدخل سند الصرف مرة واحدة. */
+    for (const row of state.labor || []) {
+      if (activePostingTx(state, 'labor', row.id)) continue;
+      const net = laborNet(row);
+      if (!(net > 0)) continue;
+      out.push({
+        label: 'يومية عمال لسه ما اترحّلتش',
+        party: null, project: byId(state.projects, row.projectId),
+        amount: net, dueDate: row.date || null, laborId: row.id,
+        daysLate: row.date ? Math.max(0, daysBetween(row.date, today)) : 0
+      });
+    }
+    for (const rec of state.recurring || []) {
+      const info = recurringDueInfo(state, rec, today);
+      if (!info.isDue || !(Number(rec.amount) > 0)) continue;
+      out.push({
+        label: 'مصروف دوري مستحق: ' + (rec.name || ''),
+        party: null, project: byId(state.projects, rec.projectId),
+        amount: money(rec.amount), dueDate: info.dueDate,
+        recurringId: rec.id,
+        daysLate: Math.max(0, daysBetween(info.dueDate, today))
       });
     }
     return out.sort((a, b) => String(a.dueDate || '9999').localeCompare(String(b.dueDate || '9999')));
+  }
+  function extraPayablePiasters(state, today, projectId) {
+    today = today || todayStr();
+    let total = 0;
+    for (const row of (state && state.labor) || []) {
+      if (projectId !== undefined && (row.projectId || null) !== projectId) continue;
+      if (activePostingTx(state, 'labor', row.id)) continue;
+      const net = laborNet(row);
+      if (net > 0) total += toPiasters(net);
+    }
+    for (const rec of (state && state.recurring) || []) {
+      if (projectId !== undefined && (rec.projectId || null) !== projectId) continue;
+      const info = recurringDueInfo(state, rec, today);
+      if (info.isDue && Number(rec.amount) > 0) total += toPiasters(rec.amount);
+    }
+    return total;
+  }
+  /* كروت الرئيسية من مصدر واحد: معايا = سيولة، ليا = أرصدة
+   * موجبة، عليا = أرصدة سالبة + يوميات/دوري مستحق لسه ما
+   * اترحّلش (مش ممثل في رصيد جهة). */
+  function homeTotals(state, today) {
+    let toMe = 0, iOwe = 0;
+    for (const party of (state && state.parties) || []) {
+      const bal = toPiasters(partyBalance(state, party.id));
+      if (bal > 0) toMe += bal;
+      else if (bal < 0) iOwe += -bal;
+    }
+    const extra = extraPayablePiasters(state, today || todayStr());
+    return {
+      liquidity: totalLiquidity(state),
+      owedToMe: fromPiasters(toMe),
+      iOwe: fromPiasters(iOwe + extra),
+      partyPayable: fromPiasters(iOwe),
+      extraPayable: fromPiasters(extra)
+    };
   }
 
   function aging(state, today) {
     today = today || todayStr();
     const buckets = { current: 0, d30: 0, d60: 0, d90: 0, over90: 0 };
     for (const b of state.billings || []) {
-      if (b.kind !== 'client_cert' || b.status === 'rejected' || b.status === 'paid' || b.archived) continue;
+      if (b.kind !== 'client_cert' || b.status === 'rejected' || b.archived) continue;
       const rem = billingRemaining(state, b);
       if (!(rem > 0)) continue;
       const late = b.dueDate && b.dueDate 
@@ -906,11 +1675,14 @@
     { code: '2030', name: 'شيكات صادرة مستحقة', type: 'liability' },
     { code: '2040', name: 'احتجازات لمقاولي الباطن والموردين', type: 'liability' },
     { code: '2050', name: 'ضرائب مستحقة', type: 'liability' },
+    { code: '2060', name: 'أجور مستحقة', type: 'liability' },
+    { code: '2070', name: 'مصروفات مستحقة', type: 'liability' },
     { code: '3010', name: 'رأس المال وتمويل المالك', type: 'equity' },
     { code: '3020', name: 'مسحوبات المالك', type: 'equity' },
     { code: '4010', name: 'إيرادات مستخلصات المشاريع', type: 'revenue' },
     { code: '4020', name: 'خصومات وغرامات مقاولين', type: 'revenue' },
     { code: '4030', name: 'أرباح فروق عملة', type: 'revenue' },
+    { code: '4040', name: 'إيرادات أخرى', type: 'revenue' },
     { code: '5010', name: 'تكلفة المشاريع (مواد وأجور ومقاولين)', type: 'expense' },
     { code: '5020', name: 'مصروفات إدارية وتشغيلية', type: 'expense' },
     { code: '5030', name: 'رسوم بنكية ومحافظ', type: 'expense' },
@@ -1032,10 +1804,19 @@
       lines.push({ code, account: chartNameOf(state, code), debit: money(debit), credit: money(credit) });
     };
     const isRetentionRelease = tx.sourceRef && tx.sourceRef.type === 'retentionRelease';
-    const allocCode = (al, isReceipt) => isRetentionRelease
-      ? (isReceipt ? '1130' : '2040')
-      : al.partyId ? partyCodeFor(state, al.partyId)
-      : (al.projectId ? (isReceipt ? '4010' : '5010') : '5020');
+    const allocCode = (al, isReceipt) => {
+      if (isRetentionRelease) return isReceipt ? '1130' : '2040';
+      if (allocationIsDirect(state, tx, al)) {
+        if (isReceipt) return '4040';
+        const category = String(al.category || tx.category || '').trim();
+        if (!al.projectId || category === 'إيجارات' || category === 'إيجار مقر' ||
+            category === 'مصروفات إدارية' || category === 'ضرائب ورسوم')
+          return '5020';
+        return '5010';
+      }
+      return al.partyId ? partyCodeFor(state, al.partyId)
+        : (al.projectId ? (isReceipt ? '4010' : '5010') : '5020');
+    };
     /* القيد بالجنيه دائمًا: سطر حساب بعملة غير الجنيه يدخل بقيمته
      * المحولة بسعر التحويل اليدوي المكتوب على السطر (v13) */
     const egp = (l) => lineEgpAmount(state, l);
@@ -1106,21 +1887,155 @@
       }));
   }
 
+  /* ---------- مراجع وفترة ومصدر ترحيل (v26) ---------- */
+  const SOURCE_REF_TABLES = {
+    check: 'checks', labor: 'labor', recurring: 'recurring',
+    retentionRelease: 'retentionReleases', advance: 'advances',
+    billing: 'billings', stockMove: 'stockMoves',
+    goodsReceipt: 'goodsReceipts', purchaseOrder: 'purchaseOrders'
+  };
+  function sourceRefTarget(state, ref) {
+    if (!ref || !SOURCE_REF_TABLES[ref.type] || !ref.id) return null;
+    return byId(state && state[SOURCE_REF_TABLES[ref.type]], ref.id);
+  }
+  /* تحقق مرجع مصدر سند مرحّل: نوع معروف ومعرف نصي وسجل موجود.
+   * استرداد احتجاز قديم بلا معرف مقبول للتوافق، وأي مصدر آخر
+   * بلا معرف أو يتيم مرفوض حتى لا يتحرر الترحيل المكرر. */
+  function validateSourceRef(state, tx, options) {
+    options = options || {};
+    const ref = tx && tx.sourceRef;
+    if (ref === undefined || ref === null) return null;
+    if (!ref || typeof ref !== 'object' || Array.isArray(ref))
+      return 'مرجع مصدر السند مش صحيح';
+    if (!SOURCE_REF_TABLES[ref.type])
+      return 'نوع مصدر السند المرحّل مش معروف (' + String(ref.type || '') + ')';
+    if (ref.periodKey !== undefined && ref.periodKey !== null &&
+        !/^\d{4}-\d{2}$/.test(String(ref.periodKey)))
+      return 'شهر مصدر السند المرحّل مش صحيح';
+    if (!ref.id) {
+      if (ref.type === 'retentionRelease' && options.allowLegacyRetention !== false)
+        return null;
+      return 'سند مرحّل من غير معرف مصدره — ما ينفعش يتحفظ حتى لا يتكرر الترحيل';
+    }
+    if (typeof ref.id !== 'string') return 'معرف مصدر السند المرحّل مش صحيح';
+    if (state && !options.allowOrphanSourceRef && !sourceRefTarget(state, ref))
+      return 'مصدر السند المرحّل مش موجود في البيانات — السند ده يتيم وما ينفعش يتعدل أو يتلغي لحد ما مصدره يرجع';
+    return null;
+  }
+  /* فحص فترة لتعديل: التاريخ القديم والجديد معًا، فلا نقل حركة
+   * من فترة مقفلة ولا إدخالها فيها بالتعديل. */
+  function periodChangeError(state, oldDate, newDate, what) {
+    const label = what || 'تعديل الحركة';
+    if (oldDate && isDateClosed(state, oldDate))
+      return periodCloseError(state, oldDate, label);
+    if (newDate && isDateClosed(state, newDate))
+      return periodCloseError(state, newDate, label);
+    return null;
+  }
+  const txFinancialFingerprint = (tx) => JSON.stringify({
+    kind: tx && tx.kind, date: tx && tx.date, fee: money(tx && tx.fee),
+    lines: ((tx && tx.lines) || []).map(l => ({
+      accountId: l.accountId || null, amount: money(l.amount),
+      dir: l.dir || null, method: l.method || '', fxRate: Number(l.fxRate) || null
+    })),
+    allocations: ((tx && tx.allocations) || []).map(a => ({
+      partyId: a.partyId || null, projectId: a.projectId || null,
+      billingId: a.billingId || null, category: a.category || '',
+      nature: a.nature || null,
+      amount: money(a.amount), general: a.general === true
+    })),
+    sourceRef: (tx && tx.sourceRef) || null
+  });
+  /* سند مرحّل من مصدر (شيك/يومية/متكرر...): تعديل أرقامه ممنوع،
+   * التعديل يكون من مصدره بعد إلغاء سند الترحيل. البيان والمسؤول
+   * بس اللي يتعدلوا. */
+  function postedTxEditError(state, existing, item) {
+    if (!existing || !item) return null;
+    const refErr = validateSourceRef(state, existing);
+    if (existing.sourceRef && refErr) return refErr;
+    const oldRef = existing.sourceRef || null;
+    const newRef = item.sourceRef || null;
+    if (JSON.stringify(oldRef) !== JSON.stringify(newRef))
+      return 'مرجع مصدر السند ما بيتغيرش بالتعديل — إلغِ السند واعمله من مصدره الصح';
+    if (oldRef && txFinancialFingerprint(existing) !== txFinancialFingerprint(item))
+      return 'السند ده مرحّل من مصدره وحرّك الفلوس — ما ينفعش تغيّر مبلغه أو تاريخه أو حساباته أو توزيعاته. إلغِ سند الترحيل الأول وبعدين عدّل المصدر ورحّله تاني';
+    return null;
+  }
+  /* إلغاء سند مرحّل مسموح وهو طريق فك الترحيل، بشرط مصدره موجود
+   * ومعروف حتى ترجع حالة المصدر صح. اليتيم/بلا مصدر ممنوع. */
+  function postedTxCancelError(state, tx) {
+    if (!tx) return 'السند مش موجود';
+    if (tx.cancelled) return 'السند ده ملغي أصلًا وقيده العكسي متسجل';
+    if (!tx.sourceRef) return null;
+    return validateSourceRef(state, tx);
+  }
+  const txCancelError = postedTxCancelError;
+  function txEditError(state, existing, item) {
+    if (!existing || !item) return null;
+    const posted = postedTxEditError(state, existing, item);
+    if (posted) return posted;
+    if (txFinancialFingerprint(existing) !== txFinancialFingerprint(item))
+      return periodChangeError(state, existing.date, item.date, 'تعديل السند');
+    return null;
+  }
+
   /* تحقق شامل من سند قبل الحفظ (يُستخدم في النسختين):
-   * النوع والتاريخ، كل سطر بمبلغ موجب وحساب موجود في السطر، عدم تكرار
-   * الحساب في أسطر الدفع، كل توزيعة بمبلغ موجب وجهة أو مشروع، عدم تكرار
-   * نفس التوزيعة (جهة+مشروع+تصنيف)، وتساوي الطرفين. */
-  function validateVoucher(tx, state) {
+   * النوع والتاريخ والفترة، حسابات موجودة وشغالة وغير مؤرشفة،
+   * جهات ومشاريع ومستخلصات موجودة وغير مؤرشفة ومتطابقة مع
+   * المستخلص واتجاهه، عدم تجاوز صافي المستخلص (مع استثناء
+   * تعديل نفس السند بنفس مبلغه القديم)، مرجع مصدر سليم بلا
+   * ترحيل مكرر، وتساوي الطرفين. من غير state يبقى الفحص
+   * الأساسي بس لتوافق الاستدعاءات القديمة. */
+  function validateVoucher(tx, state, options) {
+    options = options || {};
     if (!tx || typeof tx !== 'object') return 'بيانات السند مش صحيحة';
     if (!['receipt', 'payment', 'transfer', 'owner_in', 'owner_out'].includes(tx.kind))
       return 'نوع العملية مش معروف';
     if (!isDateStr(tx.date)) return 'اكتب تاريخ صحيح للسند';
+    const existingTx = state
+      ? byId(state.transactions, options.existingTxId || tx.id) : null;
+    if (state && existingTx) {
+      const editErr = postedTxEditError(state, existingTx, tx);
+      if (editErr) return editErr;
+    }
+    if (state && !options.allowClosedPeriod) {
+      const sameFinancial = existingTx &&
+        txFinancialFingerprint(existingTx) === txFinancialFingerprint(tx);
+      if (!sameFinancial) {
+        const perr = existingTx
+          ? periodChangeError(state, existingTx.date, tx.date,
+              'تعديل سند')
+          : periodCloseError(state, tx.date, 'تسجيل سند');
+        if (perr) return perr;
+      }
+    }
+    const srcErr = validateSourceRef(state, tx, options);
+    if (srcErr) return srcErr;
+    if (state && tx.sourceRef && tx.sourceRef.id && !tx.cancelled) {
+      const dup = activePostingTx(state, tx.sourceRef.type, tx.sourceRef.id,
+        tx.sourceRef.periodKey == null ? null : tx.sourceRef.periodKey);
+      if (dup && dup.id !== (existingTx && existingTx.id) && dup.id !== tx.id)
+        return 'المصدر ده اترحّل خلاص بسند ' + (dup.voucherNo || '') +
+          ' — الترحيل المكرر ممنوع، إلغِ السند الأول لو لازم ترحّله تاني';
+    }
     const lines = Array.isArray(tx.lines) ? tx.lines : [];
     const seenAccounts = new Set();
+    const existingAccountIds = new Set(((existingTx && existingTx.lines) || [])
+      .map(l => l.accountId));
     for (const l of lines) {
       if (!l || !l.accountId) return 'في سطر دفع من غير حساب';
       const amt = Number(l.amount);
       if (!Number.isFinite(amt) || amt <= 0) return 'في سطر دفع بمبلغ غير صحيح (لازم أكبر من صفر)';
+      if (state) {
+        const acc = byId(state.accounts, l.accountId);
+        if (!acc) return 'في سطر دفع بحساب مش موجود — اختار خزينة / بنك موجود';
+        if (!options.allowArchivedRefs && !existingAccountIds.has(l.accountId)) {
+          if (acc.active === false)
+            return 'حساب «' + (acc.name || '') + '» موقوف — اختار حساب شغال';
+          if (isArchived(acc))
+            return 'حساب «' + (acc.name || '') + '» مؤرشف — استعده الأول أو اختار حساب تاني';
+        }
+      }
       if (tx.kind !== 'transfer') {
         if (seenAccounts.has(l.accountId))
           return 'الحساب نفسه مكرر في طرق الدفع — اجمع المبلغ في سطر واحد';
@@ -1129,7 +2044,6 @@
     }
     const fee = Number(tx.fee || 0);
     if (!Number.isFinite(fee) || fee < 0) return 'رسوم التحويل مش صحيحة';
-    /* فصل العملات (v13): سطر حساب بعملة غير الجنيه لازم سعر تحويل يدوي */
     if (state) {
       for (const l of lines) {
         const acc = byId(state.accounts, l.accountId);
@@ -1167,20 +2081,24 @@
     if (linesTotal <= 0) return 'اكتب مبلغ أكبر من صفر';
     const allocs = Array.isArray(tx.allocations) ? tx.allocations : [];
     const allocTotal = allocs.reduce((s, a) => s + toPiasters(a && a.amount), 0);
-    if (tx.kind === 'receipt' || tx.kind === 'payment') {
-      if (allocTotal <= 0) return 'حدد الجهة أو المشروع';
+    if (tx.kind === 'receipt' || tx.kind === 'payment' || allocs.length) {
+      if ((tx.kind === 'receipt' || tx.kind === 'payment') && allocTotal <= 0)
+        return 'حدد الجهة أو المشروع';
       const seenAlloc = new Set();
+      const existingPartyIds = new Set(((existingTx && existingTx.allocations) || [])
+        .map(a => a.partyId).filter(Boolean));
+      const existingProjectIds = new Set(((existingTx && existingTx.allocations) || [])
+        .map(a => a.projectId).filter(Boolean));
+      const existingBillingIds = new Set(((existingTx && existingTx.allocations) || [])
+        .map(a => a.billingId).filter(Boolean));
+      const billingAllocInTx = {};
       for (const a of allocs) {
         if (!a) return 'في توزيعة ناقصة في السند';
         const amt = Number(a.amount);
         if (!Number.isFinite(amt) || amt <= 0) return 'في توزيعة بمبلغ غير صحيح (لازم أكبر من صفر)';
-        if (!a.partyId && !a.projectId && a.general !== true) return 'في توزيعة من غير جهة ولا مشروع';
-        /* v22 (طلب حامد): السند اليدوي من «استلمت/دفعت فلوس» لازم
-         * كل توزيعة فيه بجهة ومشروع معًا، عشان الفلوس ما تضيعش
-         * من غير ما يعرف راحت فين. الاستثناء الوحيد دفع استلام
-         * مواد المخزن: على المورد بس ومن غير مشروع (قاعدة منع
-         * حساب التكلفة مرتين تحت). الترحيلات الداخلية (شيك/يومية/
-         * متكرر) ما عليهاش العلامة دي فمش بتتأثر. */
+        if (!a.partyId && !a.projectId && a.general !== true &&
+            (tx.kind === 'receipt' || tx.kind === 'payment'))
+          return 'في توزيعة من غير جهة ولا مشروع';
         if (tx.requirePartyProject === true) {
           const linkedGr = state && a.billingId ? byId(state.billings, a.billingId) : null;
           const goodsReceipt = !!(linkedGr && linkedGr.source === 'goods_receipt');
@@ -1191,28 +2109,99 @@
         }
         if (a.billingId != null && a.billingId !== '' && typeof a.billingId !== 'string')
           return 'ربط التوزيعة بالمستخلص مش صحيح';
-        /* دفع مواد المخزن (v14): المستحق اتسجل عند الاستلام على
-         * المورد، وتكلفة المشروع بتتسجل عند الصرف من المخزن —
-         * تخصيص الدفع على مشروع كمان يحسب التكلفة مرتين، فممنوع
-         * بشرح واضح. الدفع على المورد وربطه بإذن الاستلام بس. */
-        if (state && a.billingId) {
-          const linked = byId(state.billings, a.billingId);
-          if (linked && linked.source === 'goods_receipt') {
-            if (a.projectId)
-              return 'الدفعة دي مربوطة باستلام مواد للمخزن: ادفعها على المورد بس من غير مشروع، لأن تكلفة المشروع بتتسجل لما المواد تتصرف من المخزن على المشروع — كده التكلفة ما تتحسبش مرتين';
-            if (a.partyId && linked.partyId && a.partyId !== linked.partyId) {
-              const sup = byId(state.parties, linked.partyId);
-              return 'استلام المواد ده مستحق لمورد «' + ((sup && sup.name) || '') +
-                '» — الدفع لازم يكون لنفس المورد عشان كشفه يتصفّى صح';
+        if (a.nature !== undefined && a.nature !== null &&
+            a.nature !== 'account' && a.nature !== 'direct')
+          return 'طبيعة التوزيعة مش صحيحة — اختار دفعة تحت الحساب أو مصروف/إيراد مباشر خلص';
+        if (a.nature === 'direct' && a.billingId)
+          return 'التوزيعة المباشرة ما بتتسددش على مستخلص / فاتورة — اختار دفعة تحت الحساب أو شيل ربط المستخلص';
+        if (state) {
+          if (a.partyId) {
+            const party = byId(state.parties, a.partyId);
+            if (!party) return 'في توزيعة بجهة مش موجودة — اختار جهة موجودة';
+            if (!options.allowArchivedRefs && isArchived(party) &&
+                !existingPartyIds.has(a.partyId))
+              return 'جهة «' + (party.name || '') + '» مؤرشفة — استعدها الأول أو اختار جهة تانية';
+          }
+          if (a.projectId) {
+            const project = byId(state.projects, a.projectId);
+            if (!project) return 'في توزيعة بمشروع مش موجود — اختار مشروع موجود';
+            if (!options.allowArchivedRefs && isArchived(project) &&
+                !existingProjectIds.has(a.projectId))
+              return 'مشروع «' + (project.name || '') + '» مؤرشف — استعده الأول أو اختار مشروع تاني';
+          }
+          if (a.budgetItemId) {
+            const budget = byId(state.budgets, a.budgetItemId);
+            if (!budget) return 'في توزيعة ببند خطة مش موجود';
+            if (a.projectId && budget.projectId !== a.projectId)
+              return 'بند الخطة المختار مش تبع مشروع التوزيعة';
+          }
+          if (a.billingId) {
+            const linked = byId(state.billings, a.billingId);
+            if (!linked) return 'في توزيعة مربوطة بمستخلص / فاتورة مش موجودة';
+            if (!options.allowArchivedRefs && !existingBillingIds.has(a.billingId)) {
+              if (linked.status === 'rejected')
+                return 'المستخلص / الفاتورة المرتبطة مرفوضة — ما ينفعش تسدد عليها';
+              if (isArchived(linked))
+                return 'المستخلص / الفاتورة المرتبطة مؤرشفة — استعدها الأول';
             }
+            if (tx.kind === 'receipt' && linked.kind !== 'client_cert')
+              return 'سند القبض ما يتسددش على فاتورة مورد / مستخلص مقاول — اختار مستخلص عميل';
+            if (tx.kind === 'payment' && linked.kind === 'client_cert')
+              return 'سند الصرف ما يتسددش على مستخلص عميل — اختار فاتورة مورد أو مستخلص مقاول';
+            if (a.partyId && linked.partyId && a.partyId !== linked.partyId) {
+              const bp = byId(state.parties, linked.partyId);
+              return 'المستخلص / الفاتورة دي تبع «' + ((bp && bp.name) || '') +
+                '» — السداد لازم يكون لنفس المورد / نفس الجهة عشان كشفها يتصفّى صح';
+            }
+            if (!a.partyId && linked.partyId && tx.requirePartyProject === true)
+              return 'اختار جهة المستخلص الأول';
+            if (linked.source === 'goods_receipt') {
+              if (a.projectId)
+                return 'الدفعة دي مربوطة باستلام مواد للمخزن: ادفعها على المورد بس من غير مشروع، لأن تكلفة المشروع بتتسجل لما المواد تتصرف من المخزن على المشروع — كده التكلفة ما تتحسبش مرتين';
+            } else if (linked.projectId) {
+              if (a.projectId && a.projectId !== linked.projectId) {
+                const bp = byId(state.projects, linked.projectId);
+                return 'المستخلص / الفاتورة دي على مشروع «' + ((bp && bp.name) || '') +
+                  '» — السداد لازم يكون على نفس المشروع عشان أرقامه تفضل مترابطة';
+              }
+              if (!a.projectId && tx.requirePartyProject === true)
+                return 'اختار مشروع المستخلص الأول';
+            }
+            billingAllocInTx[a.billingId] =
+              (billingAllocInTx[a.billingId] || 0) + toPiasters(a.amount);
           }
         }
-        const key = String(a.partyId || '') + '|' + String(a.projectId || '') + '|' + String(a.category || '');
+        const key = String(a.partyId || '') + '|' + String(a.projectId || '') + '|' +
+          String(a.category || '') + '|' + String(a.billingId || '') + '|' +
+          allocationNature(state, tx, a);
         if (seenAlloc.has(key))
-          return 'نفس التوزيعة متكررة (نفس الجهة والمشروع والبند) — اجمعها في سطر واحد';
+          return 'نفس التوزيعة متكررة (نفس الجهة والمشروع والبند والمستخلص) — اجمعها في سطر واحد';
         seenAlloc.add(key);
       }
-      if (linesTotal !== allocTotal) return 'مجموع طرق الدفع مش قد مجموع التوزيع على الجهات';
+      if (state) {
+        for (const billingId of Object.keys(billingAllocInTx)) {
+          const linked = byId(state.billings, billingId);
+          if (!linked) continue;
+          const net = Math.max(0, toPiasters(billingNetOf(linked)));
+          const paidElsewhere = billingBaselinePiasters(state, linked) +
+            billingAllocationsPiasters(state, billingId,
+              existingTx ? existingTx.id : tx.id) +
+            billingDeductionPiasters(state, billingId);
+          const thisAlloc = billingAllocInTx[billingId];
+          const existingAlloc = existingTx
+            ? (existingTx.allocations || [])
+                .filter(a => a.billingId === billingId)
+                .reduce((x, a) => x + toPiasters(a.amount), 0) : 0;
+          if (paidElsewhere + thisAlloc > net && thisAlloc > existingAlloc) {
+            const remaining = Math.max(0, net - paidElsewhere);
+            return 'مبلغ السداد أكبر من متبقي المستخلص / الفاتورة (' +
+              fmt(fromPiasters(remaining)) + ' جنيه) — راجع الرقم أو شيل الربط بالمستخلص لو دي دفعة مقدمة';
+          }
+        }
+      }
+      if ((tx.kind === 'receipt' || tx.kind === 'payment') &&
+          linesTotal !== allocTotal)
+        return 'مجموع طرق الدفع مش قد مجموع التوزيع على الجهات';
     }
     return null;
   }
@@ -1239,7 +2228,7 @@
   const IMPORT_MAX_RECORDS = 200000;
   const IMPORT_MONEY_FIELDS = ['amount', 'gross', 'net', 'paid', 'planned', 'openingBalance',
     'contractValue', 'retention', 'taxWithheld', 'vat', 'cover', 'commission', 'fee',
-    'unitPrice', 'penalty', 'materialsDeduction', 'subContractValue'];
+    'unitPrice', 'penalty', 'materialsDeduction', 'subContractValue', 'legacyPaidBaseline'];
   const IMPORT_DATE_FIELDS = ['date', 'dueDate', 'issueDate', 'expiryDate', 'startDate', 'endDate', 'settledDate',
     'neededDate', 'validUntil', 'expectedDate'];
 
@@ -1296,6 +2285,7 @@
 
   function validateImportBackup(parsed) {
     const errors = [];
+    const warnings = [];
     const fail = (m) => errors.push(m);
     const bad = (event, err) => ({ ok: false, event: event, errors: [err || event] });
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
@@ -1321,10 +2311,14 @@
     if (errors.length) return { ok: false, event: errors[0], errors: errors };
     // المعرفات: موجودة كنص وفريدة داخل كل جدول، وعدد السجلات ضمن الحد
     const ids = {};
+    let totalRecords = 0;
     for (const t of IMPORT_TABLES) {
       ids[t] = new Set();
       const rows = state[t] || [];
+      totalRecords += rows.length;
       if (rows.length > IMPORT_MAX_RECORDS) fail('جدول «' + t + '» أكبر من الحد المسموح في النسخة');
+      if (t === 'attachments' && rows.length > 10000)
+        fail('عدد المرفقات في النسخة أكبر من الحد المسموح');
       for (const item of rows) {
         if (!item || typeof item !== 'object' || Array.isArray(item)) { fail('في سجل مش صحيح في جدول «' + t + '»'); continue; }
         if (!item.id || typeof item.id !== 'string') { fail('في سجل من غير معرف (id) في جدول «' + t + '»'); continue; }
@@ -1332,6 +2326,8 @@
         ids[t].add(item.id);
       }
     }
+    if (totalRecords > 500000)
+      fail('عدد سجلات النسخة كلها أكبر من الحد المسموح');
     // قيم رقمية وتواريخ ضمن نطاقات معقولة (settled الـboolean القديم مستثنى لأنه مش رقم)
     for (const t of IMPORT_TABLES) {
       for (const item of state[t] || []) {
@@ -1391,19 +2387,94 @@
     (state.billings || []).forEach(b => {
       ref('parties', b.partyId, 'جهة المستخلص/الفاتورة «' + (b.number || b.id) + '»');
       ref('projects', b.projectId, 'مشروع المستخلص/الفاتورة «' + (b.number || b.id) + '»');
+      if (!['client_cert', 'contractor_cert', 'supplier_invoice'].includes(b.kind))
+        fail('نوع مستخلص / فاتورة غير معروف في النسخة');
+      if (b.status !== undefined && b.status !== null &&
+          !['open', 'partial', 'paid', 'approved', 'rejected'].includes(b.status))
+        fail('حالة مستخلص / فاتورة غير معروفة في النسخة');
+      for (const f of ['gross', 'net', 'paid', 'legacyPaidBaseline', 'retention']) {
+        if (b[f] === undefined || b[f] === null) continue;
+        if (!(Number(b[f]) >= 0))
+          fail('قيمة سالبة في حقل «' + f + '» بمستخلص في النسخة');
+      }
     });
     (state.checks || []).forEach(c => {
       ref('parties', c.partyId, 'جهة الشيك «' + (c.checkNo || c.id) + '»');
       ref('projects', c.projectId, 'مشروع الشيك «' + (c.checkNo || c.id) + '»');
       ref('accounts', c.accountId, 'حساب الشيك «' + (c.checkNo || c.id) + '»');
+      ref('billings', c.billingId, 'مستخلص الشيك «' + (c.checkNo || c.id) + '»');
+      if (!['in', 'out'].includes(c.direction))
+        fail('اتجاه شيك غير معروف في النسخة');
+      if (!(Number(c.amount) > 0)) fail('مبلغ شيك مش صحيح في النسخة');
+      if (c.status !== undefined && c.status !== null &&
+          !CHECK_STATUS.includes(c.status))
+        fail('حالة شيك غير معروفة في النسخة');
+      if (c.billingId && ids.billings.has(c.billingId)) {
+        const billing = byId(state.billings, c.billingId);
+        if (c.direction === 'in' && billing.kind !== 'client_cert')
+          fail('شيك وارد مربوط بفاتورة مورد / مستخلص مقاول في النسخة');
+        if (c.direction === 'out' && billing.kind === 'client_cert')
+          fail('شيك صادر مربوط بمستخلص عميل في النسخة');
+        if (c.partyId && billing.partyId && c.partyId !== billing.partyId)
+          fail('جهة شيك لا تطابق جهة مستخلصه في النسخة');
+        if (c.projectId && billing.projectId && c.projectId !== billing.projectId)
+          fail('مشروع شيك لا يطابق مشروع مستخلصه في النسخة');
+      }
     });
     (state.advances || []).forEach(a => {
+      if (!a.partyId) fail('سلفة من غير جهة في النسخة');
       ref('parties', a.partyId, 'جهة السلفة');
       ref('projects', a.projectId, 'مشروع السلفة');
+      ref('accounts', a.accountId, 'حساب السلفة');
+      if (!(Number(a.amount) > 0)) fail('مبلغ سلفة مش صحيح في النسخة');
+      if (a.date && !isDateStr(String(a.date).slice(0, 10)))
+        fail('تاريخ سلفة مش صحيح في النسخة');
+      if (!a.date && a.cashPosted === true)
+        fail('سلفة نقدية جديدة من غير تاريخ في النسخة');
+      for (const f of ['cashPosted', 'legacyAdvance']) {
+        if (a[f] !== undefined && typeof a[f] !== 'boolean')
+          fail('علامة «' + f + '» في سلفة مش صحيحة في النسخة');
+      }
+      if (a.cashPosted === true && a.legacyAdvance === true)
+        fail('سلفة معلّمة جديدة وقديمة معًا في النسخة');
+      if (a.cashPosted === true && !a.accountId)
+        fail('سلفة نقدية من غير حساب في النسخة');
       if (typeof a.settled === 'number') {
         const amt = Number(a.amount) || 0;
         if (a.settled < 0 || a.settled > amt) fail('مبلغ تسوية سلفة خارج نطاق مبلغ السلفة نفسها');
       }
+      if (a.settlements !== undefined && !Array.isArray(a.settlements))
+        fail('تسويات سلفة مش مصفوفة في النسخة');
+      const settlementIds = new Set();
+      let settlementTotal = 0;
+      for (const st of a.settlements || []) {
+        if (!st || typeof st !== 'object' || Array.isArray(st)) {
+          fail('تسوية سلفة مش صحيحة في النسخة'); continue;
+        }
+        if (!st.id || typeof st.id !== 'string' || settlementIds.has(st.id))
+          fail('معرف تسوية سلفة مفقود أو مكرر في النسخة');
+        settlementIds.add(st.id);
+        if (!ADVANCE_SETTLEMENT_TYPES.includes(st.type))
+          fail('نوع تسوية سلفة غير معروف في النسخة');
+        if (st.date && !isDateStr(String(st.date).slice(0, 10)))
+          fail('تاريخ تسوية سلفة مش صحيح في النسخة');
+        if (!st.date && !st.legacySettlement)
+          fail('تسوية سلفة جديدة من غير تاريخ في النسخة');
+        if (!(Number(st.amount) > 0))
+          fail('مبلغ تسوية سلفة مش صحيح في النسخة');
+        settlementTotal += toPiasters(st.amount);
+        ref('accounts', st.accountId, 'حساب تسوية سلفة');
+        ref('projects', st.projectId, 'مشروع تسوية سلفة');
+        ref('budgets', st.budgetItemId, 'بند خطة تسوية سلفة');
+        ref('billings', st.billingId, 'مستخلص تسوية خصم سلفة');
+        if (st.type === 'cash_return' && !st.legacySettlement &&
+            !(st.accountId || a.accountId))
+          fail('تسوية رد نقدي من غير حساب في النسخة');
+        if (st.billingId && st.type !== 'deduction')
+          fail('تسوية سلفة مربوطة بمستخلص وهي مش خصم في النسخة');
+      }
+      if (settlementTotal > toPiasters(a.amount))
+        fail('مجموع تسويات سلفة أكبر من مبلغها في النسخة');
     });
     (state.guarantees || []).forEach(g => ref('projects', g.projectId, 'مشروع خطاب الضمان'));
     (state.labor || []).forEach(l => { ref('projects', l.projectId, 'مشروع اليومية');
@@ -1472,6 +2543,8 @@
       }
       const verr = importVoucherCheck(tx, state);
       if (verr) fail('سند «' + (tx.voucherNo || tx.id || 'بدون رقم') + '» غير صالح: ' + verr);
+      const srcErr = validateSourceRef(state, tx);
+      if (srcErr) fail('سند «' + (tx.voucherNo || tx.id || 'بدون رقم') + '»: ' + srcErr);
       (tx.lines || []).forEach(l => ref('accounts', l && l.accountId, 'حساب سطر سند «' + (tx.voucherNo || '') + '»'));
       (tx.allocations || []).forEach(al => {
         if (!al) return;
@@ -1481,20 +2554,49 @@
       });
     });
     // جداول المرحلة 3 (v13) اختيارية وإضافية: غيابها في نسخ v12 مقبول
-    (state.attachments || []).forEach(a => {
-      if (!ATTACHMENT_ENTITY_TYPES.includes(a.entityType))
+    /* مرفقات: معرف واسم تخزين آمنان من عبور المسارات، والمرفق
+     * اليتيم (سجله مش موجود) يتنظف مع تحذير بدل رفض النسخة
+     * كلها، أما النوع المجهول أو الاسم الخطر فيرفض بأمان. */
+    const attachmentTable = { project:'projects', billing:'billings',
+      transaction:'transactions', party:'parties', check:'checks',
+      advance:'advances', guarantee:'guarantees',
+      goodsReceipt:'goodsReceipts', purchaseOrder:'purchaseOrders' };
+    const keptAttachments = [];
+    for (const a of state.attachments || []) {
+      if (!ATTACHMENT_ENTITY_TYPES.includes(a.entityType)) {
         fail('مرفق مربوط بنوع سجل غير معروف في النسخة');
-      else ref({ project:'projects', billing:'billings', transaction:'transactions',
-          party:'parties', check:'checks', advance:'advances',
-          guarantee:'guarantees', goodsReceipt:'goodsReceipts',
-          purchaseOrder:'purchaseOrders' }[a.entityType] || 'transactions',
-        a.entityId, 'سجل المرفق «' + (a.name || a.id) + '»');
+        continue;
+      }
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(String(a.id || ''))) {
+        fail('معرف مرفق غير آمن في النسخة');
+        continue;
+      }
+      if (String(a.name || '').length > 255)
+        fail('اسم مرفق أطول من الحد المسموح في النسخة');
+      if (a.storedName !== undefined && a.storedName !== null && a.storedName !== '') {
+        const stored = String(a.storedName);
+        const ext = ATTACHMENT_MIMES[String(a.mime || '').toLowerCase()];
+        if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,159}\.(png|jpg|webp|gif|pdf)$/.test(stored) ||
+            stored.includes('..') || (ext && !stored.endsWith('.' + ext)))
+          fail('اسم تخزين مرفق غير آمن أو لا يطابق نوعه في النسخة');
+      }
+      const targetTable = attachmentTable[a.entityType];
+      if (!a.entityId || !ids[targetTable].has(a.entityId)) {
+        warnings.push('اتشال مرفق يتيم «' + (a.name || a.id) +
+          '» لأن سجله مش موجود في النسخة');
+        continue;
+      }
       const aerr = validateAttachmentMeta(a, ATTACHMENT_MAX_BYTES);
       if (aerr) fail('مرفق «' + (a.name || a.id) + '» غير صالح: ' + aerr);
-      if (a.dataBase64 !== undefined && a.dataBase64 !== null &&
-          (typeof a.dataBase64 !== 'string' || a.dataBase64.length > ATTACHMENT_MAX_B64))
-        fail('بيانات مرفق «' + (a.name || a.id) + '» أكبر من الحد المسموح في النسخة');
-    });
+      if (a.dataBase64 !== undefined && a.dataBase64 !== null) {
+        if (typeof a.dataBase64 !== 'string' ||
+            a.dataBase64.length > ATTACHMENT_MAX_B64 ||
+            !/^[A-Za-z0-9+/=\s]*$/.test(a.dataBase64))
+          fail('بيانات مرفق «' + (a.name || a.id) + '» مش صحيحة أو أكبر من الحد المسموح في النسخة');
+      }
+      keptAttachments.push(a);
+    }
+    if (Array.isArray(state.attachments)) state.attachments = keptAttachments;
     (state.auditLog || []).forEach(a => {
       if (!a || typeof a.at !== 'string' || !a.at ||
           typeof a.action !== 'string' || !a.action)
@@ -1593,8 +2695,25 @@
       else if (!journalBalanced(e))
         fail('في قيد محاسبي غير متوازن بتاريخ «' + (e.date || '') + '» رقم «' + (e.voucherNo || '') + '»');
     });
-    if (errors.length) return { ok: false, event: errors[0], errors: errors };
-    return { ok: true, state: state };
+    if (errors.length) return { ok: false, event: errors[0], errors: errors, warnings };
+    /* إعدادات حساسة لا تستورد من نسخة: مستخدمون وكلمات سر لا
+     * تنتقل بين الأجهزة، وباقي الإعدادات كما هي. */
+    if (state.settings && typeof state.settings === 'object') {
+      let stripped = false;
+      for (const k of ['users', 'appUsers', 'openPasswordHash',
+          'wipePasswordHash', 'password', 'currentUser']) {
+        if (state.settings[k] !== undefined) {
+          delete state.settings[k];
+          stripped = true;
+        }
+      }
+      if (stripped)
+        warnings.push('اتشالت بيانات مستخدمين / كلمات سر من النسخة المستوردة لأمانك');
+    }
+    /* تطبيع v26 بعد نجاح الفحص: baseline وربط شيكات وسلف قديمة
+     * بلا حركة خزينة رجعية، وsettled متزامن مع التسويات. */
+    normalizeStateV26(state);
+    return { ok: true, state: state, warnings };
   }
 
 
@@ -1662,7 +2781,10 @@
     } else if (table === 'billings') {
       const b = byId(state.billings, id);
       if (allocHit('billingId')) reasons.push('مرتبط بسندات قبض/صرف');
-      if (b && Number(b.paid) > 0) reasons.push('مسجل عليه مدفوع قديم');
+      if ((state.checks || []).some(c => c.billingId === id)) reasons.push('مرتبط بشيكات');
+      if ((state.advances || []).some(a => advanceSettlementsRaw(a)
+          .some(st => st.billingId === id))) reasons.push('مرتبط بتسوية خصم عهدة');
+      if (b && billingPaid(state, b) > 0) reasons.push('مسجل عليه مدفوع سابق');
       if ((state.retentionReleases || []).some(r => r.billingId === id)) reasons.push('مرتبط باسترداد احتجاز');
       if (b && b.source === 'goods_receipt') reasons.push('مستحق استلام مواد مربوط بالمخزن');
       if ((state.goodsReceipts || []).some(g => g.billingId === id)) reasons.push('مرتبط بإذن استلام مواد');
@@ -1675,7 +2797,7 @@
   /* حقول محمية: نماذج التعديل ما تمسحهاش ولا تغيّرها — الأرشفة
    * والترحيل ليهم أكشنز مخصوصة، والتعديل العادي يحافظ عليها. */
   const PROTECTED_FIELDS = ['archived', 'archivedAt', 'postedTxId', 'postedAt',
-    'postedPeriods', 'statusHistory', 'code'];
+    'postedPeriods', 'statusHistory', 'code', 'legacyPaidBaseline'];
   function mergeProtectedFields(existing, item) {
     if (!existing || !item || typeof item !== 'object') return item;
     for (const f of PROTECTED_FIELDS) {
@@ -1797,7 +2919,27 @@
       push({ type: 'advance', id: a.id, date: a.date, kind: 'advance',
         voucherNo: a.voucherNo || '', amount: money(a.amount),
         description: a.purpose || '', partyId: a.partyId || null,
-        projectId: a.projectId || null, accountId: null, matched, score });
+        projectId: a.projectId || null, accountId: a.accountId || null, matched, score });
+    }
+    for (const a of state.advances || []) {
+      for (const st of advanceSettlementsRaw(a)) {
+        let score = 0, matched = '';
+        const hit = (cond, sc, label) => { if (cond && sc > score) { score = sc; matched = label; } };
+        hit(normSearch(a.voucherNo).includes(q), 83, 'رقم إذن العهدة');
+        if (amountQ != null) hit(toPiasters(st.amount) === toPiasters(amountQ), 75, 'المبلغ');
+        hit(normSearch(st.category).includes(q) || normSearch(st.notes).includes(q), 55, 'البيان');
+        if (!score) continue;
+        push({ type: 'advanceSettlement', id: st.id, advanceId: a.id,
+          date: st.date || a.date, kind: st.type,
+          voucherNo: a.voucherNo || '', amount: money(st.amount),
+          description: ({ expense: 'تسوية عهدة بمصروف',
+            cash_return: 'رد نقدي من عهدة',
+            deduction: 'تسوية عهدة بالخصم' }[st.type] || 'تسوية عهدة') +
+            (st.notes ? ' — ' + st.notes : ''),
+          partyId: a.partyId || null,
+          projectId: st.projectId || a.projectId || null,
+          accountId: st.accountId || null, matched, score });
+      }
     }
     /* مخزن ومشتريات (v14): بحث برقم إذن/صنف/مورد/مشروع/مبلغ */
     for (const mv of state.stockMoves || []) {
@@ -1889,6 +3031,8 @@
     if (check.status === 'bounced') return { error: 'الشيك ده رجع بدون رصيد — ما ينفعش يترحّل' };
     if (check.status === 'cancelled') return { error: 'الشيك ده ملغي — ما ينفعش يترحّل' };
     if (!(Number(check.amount) > 0)) return { error: 'مبلغ الشيك مش صحيح' };
+    const checkErr = validateCheck(state, check, check);
+    if (checkErr) return { error: checkErr };
     const existing = activePostingTx(state, 'check', check.id);
     if (existing) return { error: 'الشيك ده اترحّل خلاص بسند ' + (existing.voucherNo || '') +
       ' — لو عايز ترحّله تاني إلغِ السند الأول', tx: existing };
@@ -1897,29 +3041,52 @@
     if (accErr) return { error: accErr };
     const isIn = check.direction === 'in';
     const party = byId(state.parties, check.partyId);
-    /* ترابط: الشيك المرحّل بيقلل متبقي أقدم مستحق مفتوح لنفس الجهة
-     * (ونفس المشروع لو الشيك مربوط بمشروع) عشان «علينا في المشروع»
-     * والالتزامات والتنبيهات ما يفضلوا شايفين الفاتورة كاملة بعد دفعها */
-    const openBilling = (state.billings || [])
-      .filter(b => b.partyId === check.partyId && b.status !== 'rejected' &&
-        b.status !== 'paid' && !b.archived &&
-        (isIn ? b.kind === 'client_cert' : b.kind !== 'client_cert') &&
-        (!check.projectId || b.projectId === check.projectId) &&
-        billingRemaining(state, b) > 0)
-      .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))[0];
+    /* الربط الصريح بالمستخلص أولًا، وإلا أقدم مستحق مفتوح لنفس
+     * الجهة/المشروع. التخصيص على المستخلص بمتبقيه بس، والزائد
+     * توزيعة جهة/مشروع بلا مستخلص حتى لا يتجاوز المدفوع الصافي
+     * ولا تضيع نقدية الشيك. */
+    let linked = check.billingId ? byId(state.billings, check.billingId) : null;
+    if (!linked) {
+      linked = (state.billings || [])
+        .filter(b => b.partyId === check.partyId && b.status !== 'rejected' &&
+          !b.archived &&
+          (isIn ? b.kind === 'client_cert' : b.kind !== 'client_cert') &&
+          (!check.projectId || b.projectId === check.projectId) &&
+          billingRemaining(state, b) > 0)
+        .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))[0] || null;
+    }
+    const amount = money(check.amount);
+    const allocations = [];
+    const partyId = (linked && linked.partyId) || check.partyId || null;
+    const projectId = linked && linked.source === 'goods_receipt' ? null
+      : (linked && linked.projectId) || check.projectId || null;
+    if (linked) {
+      const onBilling = Math.min(toPiasters(amount),
+        toPiasters(billingRemaining(state, linked)));
+      if (onBilling > 0) allocations.push({
+        partyId, projectId, billingId: linked.id, category: 'شيكات',
+        amount: fromPiasters(onBilling)
+      });
+      const rest = toPiasters(amount) - onBilling;
+      if (rest > 0) allocations.push({
+        partyId, projectId, billingId: null, category: 'شيكات',
+        amount: fromPiasters(rest), general: !(partyId || projectId)
+      });
+    } else {
+      allocations.push({ partyId, projectId, billingId: null,
+        category: 'شيكات', amount, general: !(partyId || projectId) });
+    }
     const tx = {
       date: postingDate(opts), kind: isIn ? 'receipt' : 'payment',
       description: (isIn ? 'تحصيل شيك رقم ' : 'صرف شيك رقم ') + (check.checkNo || '') +
         (party ? (isIn ? ' من ' : ' لـ') + party.name : '') +
         (check.bankName ? ' — ' + check.bankName : ''),
       responsible: opts.responsible || '', category: 'شيكات',
-      lines: [{ accountId, method: 'شيك', amount: money(check.amount), ref: check.checkNo || '' }],
-      allocations: [{ partyId: check.partyId || null, projectId: check.projectId || null,
-        billingId: openBilling ? openBilling.id : null, category: 'شيكات', amount: money(check.amount),
-        general: !(check.partyId || check.projectId) }],
+      lines: [{ accountId, method: defaultMethodForPlace(accountPlace(byId(state.accounts, accountId)), 'شيك'), amount, ref: check.checkNo || '' }],
+      allocations,
       sourceRef: { type: 'check', id: check.id }, cancelled: false
     };
-    const verr = validateVoucher(tx);
+    const verr = validateVoucher(tx, state, { allowOrphanSourceRef: true, allowArchivedRefs: true });
     if (verr) return { error: verr };
     return { tx };
   }
@@ -1944,12 +3111,12 @@
         (Number(row.advances) > 0 ? '، بعد خصم سلف ' + fmt(row.advances) + ' جنيه' : '') + ')' +
         (row.notes ? ' — ' + row.notes : ''),
       responsible: opts.responsible || '', category: 'أجور عمال',
-      lines: [{ accountId: opts.accountId, method: opts.method || 'كاش', amount: net, ref: '' }],
+      lines: [{ accountId: opts.accountId, method: defaultMethodForPlace(accountPlace(byId(state.accounts, opts.accountId)), opts.method), amount: net, ref: '' }],
       allocations: [{ partyId: null, projectId: row.projectId || null, billingId: null,
-        category: 'أجور عمال', amount: net, general: !row.projectId }],
+        category: 'أجور عمال', nature: 'direct', amount: net, general: !row.projectId }],
       sourceRef: { type: 'labor', id: row.id }, cancelled: false
     };
-    const verr = validateVoucher(tx);
+    const verr = validateVoucher(tx, state, { allowOrphanSourceRef: true, allowArchivedRefs: true });
     if (verr) return { error: verr };
     return { tx };
   }
@@ -1988,28 +3155,32 @@
       date, kind: 'payment',
       description: 'مصروف متكرر: ' + (rec.name || '') + ' — شهر ' + periodKey,
       responsible: opts.responsible || '', category: rec.category || 'مصروفات إدارية',
-      lines: [{ accountId: opts.accountId, method: opts.method || 'كاش',
+      lines: [{ accountId: opts.accountId, method: defaultMethodForPlace(accountPlace(byId(state.accounts, opts.accountId)), opts.method),
         amount: money(rec.amount), ref: '' }],
       allocations: [{ partyId: null, projectId: rec.projectId || null, billingId: null,
-        category: rec.category || 'مصروفات إدارية', amount: money(rec.amount),
-        general: !rec.projectId }],
+        category: rec.category || 'مصروفات إدارية', nature: 'direct',
+        amount: money(rec.amount), general: !rec.projectId }],
       sourceRef: { type: 'recurring', id: rec.id, periodKey }, cancelled: false
     };
-    const verr = validateVoucher(tx);
+    const verr = validateVoucher(tx, state, { allowOrphanSourceRef: true, allowArchivedRefs: true });
     if (verr) return { error: verr };
     return { tx, periodKey };
   }
 
   /* تعديل سجل اترحّل خلاص: الحقول اللي بني عليها السند ما تتغيرش
-   * عشان الأرصدة ما تختلفش عن السند — إلغِ السند الأول لو لازم. */
+   * عشان الأرصدة ما تختلفش عن السند — إلغِ السند الأول لو لازم.
+   * يشمل ربط الشيك بمستخلصه وحسابه، والمصروف المتكرر، والسند
+   * المرحّل نفسه. */
   function postedEditError(state, table, existing, item) {
     if (!existing || !item) return null;
     const changed = (f) => String(existing[f] == null ? '' : existing[f]) !==
       String(item[f] == null ? '' : item[f]);
     const amountChanged = (f) => toPiasters(existing[f] || 0) !== toPiasters(item[f] || 0);
+    if (table === 'transactions') return postedTxEditError(state, existing, item);
     if (table === 'checks' && isPosted(state, 'check', existing.id)) {
-      if (amountChanged('amount') || changed('direction') || changed('partyId') || changed('projectId'))
-        return 'الشيك ده اترحّل خلاص وحرّك الفلوس — ما ينفعش تغيّر مبلغه أو جهته. إلغِ سند الترحيل الأول لو لازم تعدّل';
+      if (amountChanged('amount') || changed('direction') || changed('partyId') ||
+          changed('projectId') || changed('billingId') || changed('accountId'))
+        return 'الشيك ده اترحّل خلاص وحرّك الفلوس — ما ينفعش تغيّر مبلغه أو جهته أو مشروعه أو مستخلصه أو حسابه. إلغِ سند الترحيل الأول لو لازم تعدّل';
       if (item.status && item.status !== 'cleared')
         return 'الشيك ده اترحّل خلاص — ما ينفعش ترجّع حالته. إلغِ سند الترحيل الأول';
     }
@@ -2017,6 +3188,13 @@
       if (amountChanged('workers') || amountChanged('dailyWage') ||
           amountChanged('advances') || changed('projectId'))
         return 'اليومية دي اترحّلت واتصرفت خلاص — ما ينفعش تغيّر أرقامها. إلغِ سند الترحيل الأول لو لازم تعدّل';
+    }
+    if (table === 'recurring') {
+      const posted = (state.transactions || []).some(t => !t.cancelled &&
+        t.sourceRef && t.sourceRef.type === 'recurring' && t.sourceRef.id === existing.id);
+      if (posted && (amountChanged('amount') || changed('projectId') ||
+          changed('category')))
+        return 'المصروف المتكرر ده اترحّل قبل كده — تغيير مبلغه أو مشروعه هيأثر على الشهور الجاية بس، وسندات الشهور اللي فاتت ثابتة. لو قصدك تصحيح شهر فات، إلغِ سند ترحيله الأول';
     }
     return null;
   }
@@ -2125,6 +3303,17 @@
       count: soonG.length, amount: sumAmt(soonG),
       dueDate: soonG.slice().sort((a, b) => String(a.expiryDate).localeCompare(String(b.expiryDate)))[0].expiryDate,
       view: 'guarantees' });
+
+    const dueAdvances = (state.advances || []).filter(a =>
+      advanceOpen(a) > 0.005 && a.dueDate && a.dueDate <= soon);
+    if (dueAdvances.length) alerts.push({
+      type: 'advance_due',
+      severity: dueAdvances.some(a => a.dueDate < today) ? 'red' : 'amber',
+      count: dueAdvances.length,
+      amount: fromPiasters(dueAdvances.reduce(
+        (x, a) => x + advanceOpenPiasters(a), 0)),
+      dueDate: dueAdvances.map(a => a.dueDate).sort()[0],
+      view: 'advances' });
 
     const dueSoonObs = obligations(state, today).filter(o =>
       o.dueDate && o.dueDate >= today && o.dueDate <= soon &&
@@ -2446,13 +3635,13 @@
       description: (direction === 'client' ? 'استرداد احتجاز ضمان من ' : 'رد احتجاز ضمان لـ') +
         (party ? party.name : '') + (data.notes ? ' — ' + data.notes : ''),
       responsible: data.responsible || '', category: 'احتجازات',
-      lines: [{ accountId: data.accountId, method: data.method || 'كاش', amount, ref: '' }],
+      lines: [{ accountId: data.accountId, method: defaultMethodForPlace(accountPlace(byId(state.accounts, data.accountId)), data.method), amount, ref: '' }],
       allocations: [{ partyId: data.partyId, projectId: data.projectId || null,
         billingId: null, category: 'استرداد احتجاز', amount }],
       sourceRef: { type: 'retentionRelease', id: data.id || null },
       cancelled: false
     };
-    const verr = validateVoucher(tx);
+    const verr = validateVoucher(tx, state, { allowOrphanSourceRef: true, allowArchivedRefs: true });
     if (verr) return { error: verr };
     const release = {
       id: data.id || null, direction, partyId: data.partyId,
@@ -2510,17 +3699,359 @@
     };
   }
 
+  /* ---------- تحقق وتجهيز السلفة والشيك (v26) ---------- */
+  const asOptions = (state, item, arg, table) => {
+    let options = {};
+    if (arg && typeof arg === 'object') {
+      if (arg.existing || arg.allowLegacy !== undefined ||
+          arg.allowClosedPeriod !== undefined || arg.allowArchivedRefs !== undefined)
+        options = arg;
+      else options = { existing: arg };
+    }
+    if (!options.existing && item && item.id && state && table)
+      options.existing = byId(state[table], item.id);
+    return options;
+  };
+  function refActiveError(state, table, id, label, existingId, options) {
+    if (!id) return null;
+    const rec = byId(state && state[table], id);
+    if (!rec) return label + ' المختار مش موجود';
+    if (options && options.allowArchivedRefs) return null;
+    if (existingId && existingId === id) return null;
+    if (table === 'accounts' && rec.active === false)
+      return 'حساب «' + (rec.name || '') + '» موقوف — اختار حساب شغال';
+    if (isArchived(rec))
+      return label + ' «' + (rec.name || rec.number || '') +
+        '» مؤرشف — استعده الأول أو اختار غيره';
+    return null;
+  }
+  function validateAdvance(state, item, arg) {
+    if (!item || typeof item !== 'object') return 'بيانات السلفة مش صحيحة';
+    const options = asOptions(state, item, arg, 'advances');
+    const existing = options.existing || null;
+    if (!item.partyId) return 'اختار الشخص اللي أخد السلفة / العهدة الأول';
+    let err = refActiveError(state, 'parties', item.partyId, 'الشخص',
+      existing && existing.partyId, options);
+    if (err) return err;
+    err = refActiveError(state, 'projects', item.projectId, 'المشروع',
+      existing && existing.projectId, options);
+    if (err) return err;
+    if (!isDateStr(String(item.date || '').slice(0, 10)))
+      return 'اكتب تاريخ صحيح للسلفة';
+    if (item.dueDate && !isDateStr(String(item.dueDate).slice(0, 10)))
+      return 'تاريخ تسوية السلفة مش صحيح';
+    const amount = Number(item.amount);
+    if (!Number.isFinite(amount) || amount <= 0)
+      return 'مبلغ السلفة لازم يكون أكبر من صفر';
+    const cashPosted = item.cashPosted === true;
+    const legacy = item.legacyAdvance === true;
+    if (cashPosted && legacy)
+      return 'السلفة يا جديدة من حساب يا قديمة افتتاحية — ما ينفعش الاتنين';
+    if (!existing && !cashPosted && !legacy && !options.allowLegacy)
+      return 'اختار الخزينة / البنك اللي السلفة طلعت منه، أو علّمها سلفة قديمة لو دي عهدة من قبل البرنامج';
+    if (cashPosted) {
+      if (!item.accountId)
+        return 'اختار الخزينة / البنك اللي السلفة طلعت منه الأول';
+      err = refActiveError(state, 'accounts', item.accountId, 'الحساب',
+        existing && existing.accountId, options);
+      if (err) return err;
+      const acc = byId(state.accounts, item.accountId);
+      if (acc && acc.type === 'check')
+        return 'السلفة ما تطلعش من حساب شيكات تحت التحصيل — اختار خزينة / بنك / محفظة';
+    } else if (item.accountId) {
+      err = refActiveError(state, 'accounts', item.accountId, 'الحساب',
+        existing && existing.accountId, options);
+      if (err) return err;
+    }
+    if (existing && advanceCashPosted(existing) && !cashPosted && !options.allowLegacy)
+      return 'السلفة دي طلعت من حسابها فعلًا — ما ينفعش تتحول لقديمة وترجع الفلوس للخزينة على الورق. عدّل تسوياتها أو احذفها واعملها من الأول';
+    const settlements = item.settlements === undefined ? []
+      : item.settlements;
+    if (!Array.isArray(settlements)) return 'تسويات السلفة مش صحيحة';
+    const seenIds = new Set();
+    let settledTotal = 0;
+    const deductionByBilling = {};
+    for (const st of settlements) {
+      if (!st || typeof st !== 'object') return 'في تسوية سلفة مش صحيحة';
+      if (!st.id || typeof st.id !== 'string')
+        return 'في تسوية سلفة من غير معرف — احفظها من شاشة التسويات';
+      if (seenIds.has(st.id)) return 'في تسوية سلفة مكررة بنفس المعرف';
+      seenIds.add(st.id);
+      if (!ADVANCE_SETTLEMENT_TYPES.includes(st.type))
+        return 'نوع تسوية السلفة مش معروف (مصروف / رد نقدي / خصم من مستحق)';
+      if (!isDateStr(String(st.date || '').slice(0, 10)))
+        return 'اكتب تاريخ صحيح لكل تسوية سلفة';
+      const samt = Number(st.amount);
+      if (!Number.isFinite(samt) || samt <= 0)
+        return 'مبلغ تسوية السلفة لازم يكون أكبر من صفر';
+      settledTotal += toPiasters(samt);
+      const existingSt = existing
+        ? advanceSettlementsRaw(existing).find(x => x.id === st.id) : null;
+      if (st.type === 'cash_return' && !st.legacySettlement) {
+        const accId = st.accountId || item.accountId;
+        if (!accId) return 'اختار الحساب اللي الرد النقدي رجع له';
+        err = refActiveError(state, 'accounts', accId, 'حساب الرد النقدي',
+          existingSt && (existingSt.accountId || existing.accountId), options);
+        if (err) return err;
+      }
+      const projectId = st.projectId || item.projectId;
+      if (st.type === 'expense' && !projectId && !st.category)
+        return 'تسوية المصروف محتاجة مشروع أو بند مصروف عشان التكلفة ما تضيعش';
+      err = refActiveError(state, 'projects', st.projectId, 'مشروع التسوية',
+        existingSt && existingSt.projectId, options);
+      if (err) return err;
+      if (st.budgetItemId) {
+        const budget = byId(state.budgets, st.budgetItemId);
+        if (!budget) return 'بند الخطة في تسوية السلفة مش موجود';
+        if (projectId && budget.projectId !== projectId)
+          return 'بند الخطة في التسوية مش تبع مشروعها';
+      }
+      if (st.billingId) {
+        if (st.type !== 'deduction')
+          return 'ربط التسوية بمستخلص يكون في الخصم من المستحق بس';
+        const billing = byId(state.billings, st.billingId);
+        if (!billing) return 'المستخلص المرتبط بتسوية الخصم مش موجود';
+        if (billing.status === 'rejected' || isArchived(billing))
+          return 'المستخلص المرتبط بتسوية الخصم مرفوض أو مؤرشف';
+        if (billing.kind === 'client_cert')
+          return 'خصم العهدة يكون من مستحق مقاول / مورد، مش من مستخلص عميل';
+        if (billing.partyId && billing.partyId !== item.partyId)
+          return 'المستخلص المرتبط بالخصم تبع جهة تانية غير صاحب العهدة';
+        if (billing.projectId && projectId && billing.projectId !== projectId)
+          return 'المستخلص المرتبط بالخصم على مشروع تاني غير مشروع التسوية';
+        deductionByBilling[st.billingId] =
+          (deductionByBilling[st.billingId] || 0) + toPiasters(samt);
+      }
+    }
+    if (settledTotal > toPiasters(amount))
+      return 'مجموع تسويات السلفة (' + fmt(fromPiasters(settledTotal)) +
+        ' جنيه) أكبر من مبلغ السلفة نفسها (' + fmt(amount) + ' جنيه)';
+    if (item.settled !== undefined && item.settled !== true &&
+        Number.isFinite(Number(item.settled)) &&
+        toPiasters(item.settled) !== settledTotal && settlements.length)
+      return 'رقم التسوية مش قد مجموع التسويات — احفظ من شاشة التسويات عشان الأرقام تفضل مترابطة';
+    for (const billingId of Object.keys(deductionByBilling)) {
+      const billing = byId(state.billings, billingId);
+      const net = Math.max(0, toPiasters(billingNetOf(billing)));
+      let otherDeduction = 0;
+      for (const adv of state.advances || []) {
+        if (existing && adv.id === existing.id) continue;
+        if (item.id && adv.id === item.id) continue;
+        otherDeduction += settlementPiasters(adv, 'deduction',
+          { nonLegacy: true, billingId });
+      }
+      const paidElsewhere = billingBaselinePiasters(state, billing) +
+        billingAllocationsPiasters(state, billingId) + otherDeduction;
+      if (paidElsewhere + deductionByBilling[billingId] > net)
+        return 'خصم العهدة أكبر من متبقي المستخلص المرتبط (' +
+          fmt(fromPiasters(Math.max(0, net - paidElsewhere))) + ' جنيه)';
+    }
+    if (!options.allowClosedPeriod) {
+      if (!existing) {
+        err = periodCloseError(state, item.date, 'تسجيل سلفة');
+        if (err) return err;
+        for (const st of settlements) {
+          if (st.legacySettlement) continue;
+          err = periodCloseError(state, st.date, 'تسجيل تسوية سلفة');
+          if (err) return err;
+        }
+      } else {
+        const financialChanged =
+          toPiasters(existing.amount) !== toPiasters(amount) ||
+          advanceCashPosted(existing) !== cashPosted ||
+          (existing.accountId || null) !== (item.accountId || null) ||
+          String(existing.date || '') !== String(item.date || '');
+        if (financialChanged) {
+          err = periodChangeError(state, existing.date, item.date, 'تعديل سلفة');
+          if (err) return err;
+        }
+        const oldById = {};
+        for (const st of advanceSettlementsRaw(existing)) oldById[st.id] = st;
+        for (const st of settlements) {
+          const old = oldById[st.id];
+          const changedSt = !old || toPiasters(old.amount) !== toPiasters(st.amount) ||
+            old.type !== st.type || String(old.date || '') !== String(st.date || '') ||
+            (old.accountId || null) !== (st.accountId || null) ||
+            (old.billingId || null) !== (st.billingId || null);
+          if (changedSt && !st.legacySettlement) {
+            err = periodChangeError(state, old && old.date, st.date,
+              'تعديل تسوية سلفة');
+            if (err) return err;
+          }
+          delete oldById[st.id];
+        }
+        for (const old of Object.values(oldById)) {
+          if (old.legacySettlement) continue;
+          err = periodCloseError(state, old.date, 'حذف تسوية سلفة');
+          if (err) return err;
+        }
+      }
+    }
+    return null;
+  }
+  /* تجهيز سلفة للحفظ: افتراضات النموذج الجديد وتطبيع التسويات
+   * ومزامنة settled، أو {error} بلغة بسيطة. */
+  function prepareAdvance(state, raw, arg) {
+    const item = Object.assign({}, raw || {});
+    const options = asOptions(state, item, arg, 'advances');
+    const existing = options.existing || null;
+    if (existing) {
+      if (item.cashPosted === undefined) item.cashPosted = existing.cashPosted;
+      if (item.legacyAdvance === undefined) item.legacyAdvance = existing.legacyAdvance;
+      if (item.accountId === undefined) item.accountId = existing.accountId;
+      if (item.paymentMethod === undefined) item.paymentMethod = existing.paymentMethod;
+      if (item.settlements === undefined &&
+          advanceSettlementsRaw(existing).length) {
+        if (item.settled !== undefined && Number(item.settled) <
+            settledValue(existing) - 0.004)
+          return { error: 'تقليل تسوية السلفة يكون من شاشة التسويات عشان نوع كل تسوية يفضل معروف' };
+        item.settlements = advanceSettlementsRaw(existing)
+          .map(st => Object.assign({}, st));
+      }
+    } else {
+      if (item.cashPosted === undefined && item.accountId) {
+        item.cashPosted = true;
+        if (item.legacyAdvance === undefined) item.legacyAdvance = false;
+      }
+      if (options.allowLegacy && item.cashPosted === undefined) {
+        item.cashPosted = false;
+        item.legacyAdvance = true;
+      }
+      /* النية قبل التطبيع: سلفة جديدة بلا حساب وبلا تعليم صريح
+       * أنها قديمة لا تتحول لقديمة بصمت. */
+      if (!item.accountId && item.cashPosted !== true &&
+          item.legacyAdvance !== true && !options.allowLegacy)
+        return { error: 'اختار الخزينة / البنك اللي السلفة طلعت منه، أو علّمها سلفة قديمة لو دي عهدة من قبل البرنامج' };
+    }
+    item.date = String(item.date || '').slice(0, 10);
+    item.dueDate = item.dueDate ? String(item.dueDate).slice(0, 10) : null;
+    if (Array.isArray(item.settlements)) {
+      item.settlements = item.settlements.map((st, i) => {
+        const out = Object.assign({}, st);
+        if (!out.id) out.id = (item.id || 'advance') + ':settlement-' + (i + 1) +
+          '-' + String(out.date || item.date || '').replace(/-/g, '');
+        if (out.type === 'expense' && out.budgetItemId && !out.category) {
+          const budget = byId(state.budgets, out.budgetItemId);
+          if (budget) out.category = budget.category;
+        }
+        return out;
+      });
+    }
+    normalizeAdvance(item);
+    const err = validateAdvance(state, item, options);
+    if (err) return { error: err };
+    return { item };
+  }
+  /* إضافة تسوية واحدة لسلفة موجودة مع كل التحققات */
+  function addAdvanceSettlement(state, advance, settlement, arg) {
+    if (!advance) return { error: 'السلفة مش موجودة' };
+    const raw = Object.assign({}, advance, {
+      settlements: advanceSettlementsRaw(advance)
+        .map(st => Object.assign({}, st)).concat([Object.assign({}, settlement || {})]),
+      settled: undefined
+    });
+    delete raw.settled;
+    return prepareAdvance(state, raw, arg || { existing: advance });
+  }
+
+  const CHECK_STATUS = ['pending', 'issued', 'deposited', 'under_collection',
+    'cleared', 'paid', 'cashed', 'bounced', 'cancelled'];
+  function validateCheck(state, item, arg) {
+    if (!item || typeof item !== 'object') return 'بيانات الشيك مش صحيحة';
+    const options = asOptions(state, item, arg, 'checks');
+    const existing = options.existing || null;
+    if (!['in', 'out'].includes(item.direction))
+      return 'اتجاه الشيك مش معروف (وارد / صادر)';
+    if (!(Number(item.amount) > 0) || !Number.isFinite(Number(item.amount)))
+      return 'مبلغ الشيك لازم يكون أكبر من صفر';
+    if (item.status && !CHECK_STATUS.includes(item.status))
+      return 'حالة الشيك مش معروفة';
+    for (const f of ['issueDate', 'dueDate']) {
+      if (item[f] && !isDateStr(String(item[f]).slice(0, 10)))
+        return 'تاريخ الشيك مش صحيح';
+    }
+    let err = refActiveError(state, 'parties', item.partyId, 'جهة الشيك',
+      existing && existing.partyId, options);
+    if (err) return err;
+    err = refActiveError(state, 'projects', item.projectId, 'مشروع الشيك',
+      existing && existing.projectId, options);
+    if (err) return err;
+    err = refActiveError(state, 'accounts', item.accountId, 'حساب الشيك',
+      existing && existing.accountId, options);
+    if (err) return err;
+    if (item.billingId) {
+      const billing = byId(state.billings, item.billingId);
+      if (!billing) return 'المستخلص / الفاتورة المرتبطة بالشيك مش موجودة';
+      const sameBilling = existing && existing.billingId === item.billingId;
+      if (!sameBilling && (billing.status === 'rejected' || isArchived(billing)))
+        return 'المستخلص / الفاتورة المرتبطة بالشيك مرفوضة أو مؤرشفة';
+      if (item.direction === 'in' && billing.kind !== 'client_cert')
+        return 'الشيك الوارد يتربط بمستخلص عميل بس';
+      if (item.direction === 'out' && billing.kind === 'client_cert')
+        return 'الشيك الصادر يتربط بفاتورة مورد أو مستخلص مقاول بس';
+      if (item.partyId && billing.partyId && item.partyId !== billing.partyId) {
+        const bp = byId(state.parties, billing.partyId);
+        return 'المستخلص المرتبط بالشيك تبع «' + ((bp && bp.name) || '') +
+          '» — جهة الشيك لازم تكون نفس الجهة';
+      }
+      if (item.projectId && billing.projectId &&
+          item.projectId !== billing.projectId) {
+        const bp = byId(state.projects, billing.projectId);
+        return 'المستخلص المرتبط بالشيك على مشروع «' + ((bp && bp.name) || '') +
+          '» — مشروع الشيك لازم يكون نفس المشروع';
+      }
+    }
+    if (existing && isPosted(state, 'check', existing.id)) {
+      const perr = postedEditError(state, 'checks', existing, item);
+      if (perr) return perr;
+    }
+    return null;
+  }
+  function prepareCheck(state, raw, arg) {
+    const item = Object.assign({}, raw || {});
+    const options = asOptions(state, item, arg, 'checks');
+    item.amount = money(item.amount);
+    item.issueDate = item.issueDate ? String(item.issueDate).slice(0, 10) : null;
+    item.dueDate = item.dueDate ? String(item.dueDate).slice(0, 10) : null;
+    normalizeCheck(state, item);
+    const err = validateCheck(state, item, options);
+    if (err) return { error: err };
+    return { item };
+  }
+
   /* ---------- حساب وتحقق المستخلص كله (عميل/باطن/مورد) ----------
    * بيرجع {item} بعد حساب الإجمالي والاحتجاز والصافي من البنود
    * والخصومات، أو {error} بلغة بسيطة. المستخلص القديم بمبلغ
    * إجمالي من غير بنود يفضل شغال زي ما هو. */
-  function prepareBilling(state, raw) {
+  function prepareBilling(state, raw, arg) {
     const item = Object.assign({}, raw || {});
+    const options = asOptions(state, item, arg, 'billings');
+    const existing = options.existing || null;
     if (!['client_cert', 'contractor_cert', 'supplier_invoice'].includes(item.kind))
       return { error: 'نوع المستخلص / الفاتورة مش معروف' };
     if (!item.partyId || !byId(state.parties, item.partyId)) return { error: 'اختار الجهة الأول' };
+    let refErr = refActiveError(state, 'parties', item.partyId, 'الجهة',
+      existing && existing.partyId, options);
+    if (refErr) return { error: refErr };
     if (item.projectId && !byId(state.projects, item.projectId)) return { error: 'المشروع المختار مش موجود' };
+    refErr = refActiveError(state, 'projects', item.projectId, 'المشروع',
+      existing && existing.projectId, options);
+    if (refErr) return { error: refErr };
     if (!isDateStr(String(item.date || '').slice(0, 10))) return { error: 'اكتب تاريخ صحيح للمستخلص' };
+    item.date = String(item.date).slice(0, 10);
+    if (item.dueDate && !isDateStr(String(item.dueDate).slice(0, 10)))
+      return { error: 'تاريخ استحقاق المستخلص مش صحيح' };
+    item.dueDate = item.dueDate ? String(item.dueDate).slice(0, 10) : null;
+    /* baseline ثابت لا يضيع بتعديل النموذج: من السجل الحالي أولًا */
+    if (item.legacyPaidBaseline === undefined || item.legacyPaidBaseline === null) {
+      item.legacyPaidBaseline = existing
+        ? billingLegacyBaseline(state, existing)
+        : (Number(item.paid) > 0 ? money(item.paid) : 0);
+    }
+    if (!(Number(item.legacyPaidBaseline) >= 0) ||
+        !Number.isFinite(Number(item.legacyPaidBaseline)))
+      return { error: 'المدفوع السابق للمستخلص مش صحيح' };
+    item.legacyPaidBaseline = money(item.legacyPaidBaseline);
     for (const f of ['taxWithheld', 'vat', 'penalty', 'materialsDeduction']) {
       const n = Number(item[f] || 0);
       if (!Number.isFinite(n) || n < 0) return { error: 'في خصم أو ضريبة برقم مش صحيح — راجع الأرقام' };
@@ -2596,7 +4127,179 @@
       return { error: 'الصافي المستحق طالع بالسالب — الخصومات والاحتجاز أكبر من قيمة المستخلص. راجع الأرقام' };
     if (item.paid != null && (!Number.isFinite(Number(item.paid)) || Number(item.paid) < 0))
       return { error: 'المدفوع المخزّن للمستخلص مش صحيح' };
+    /* لا تصغير للصافي تحت المدفوع الفعلي من كل مصادره، ولا رفض
+     * مستخلص اتدفع منه، ولا حالة paid يدوية تخفي متبقيًا. */
+    const paidUncapped = billingBaselinePiasters(state, item) +
+      billingAllocationsPiasters(state, item.id) +
+      billingDeductionPiasters(state, item.id);
+    if (toPiasters(item.net) < paidUncapped &&
+        (!existing || toPiasters(item.net) < toPiasters(billingNetOf(existing))))
+      return { error: 'صافي المستخلص (' + fmt(item.net) +
+        ' جنيه) أقل من اللي اتدفع منه فعلًا (' +
+        fmt(fromPiasters(paidUncapped)) +
+        ' جنيه) — ما ينفعش تصغّره تحت المدفوع، إلغِ سندات السداد الأول لو الرقم غلط' };
+    if (item.status === 'rejected' && paidUncapped > 0 &&
+        (!existing || existing.status !== 'rejected'))
+      return { error: 'المستخلص ده اتدفع منه فعلًا — ما ينفعش يترفض ويختفي من المستحقات. إلغِ سندات السداد الأول' };
+    if (!options.allowClosedPeriod) {
+      const financialChanged = !existing ||
+        toPiasters(billingNetOf(existing)) !== toPiasters(item.net) ||
+        toPiasters(existing.gross || 0) !== toPiasters(item.gross || 0) ||
+        (existing.partyId || null) !== (item.partyId || null) ||
+        (existing.projectId || null) !== (item.projectId || null) ||
+        existing.kind !== item.kind ||
+        String(existing.date || '') !== String(item.date || '');
+      if (financialChanged) {
+        const perr = existing
+          ? periodChangeError(state, existing.date, item.date,
+              'تعديل مستخلص / فاتورة')
+          : periodCloseError(state, item.date, 'تسجيل مستخلص / فاتورة');
+        if (perr) return { error: perr };
+      }
+    }
+    normalizeBilling(state, item);
     return { item };
+  }
+
+  /* قيود السلفة في وضع المحاسب (مشتقة، متوازنة دائمًا):
+   * صرف عهدة جديدة مدين سلف وعهد دائن الخزينة/البنك؛ رد نقدي
+   * عكسه؛ مصروف مدين تكلفة مشروع/مصروفات إدارية دائن عهد؛ خصم
+   * مدين حساب الجهة (مقاولين/موردين/عملاء) دائن عهد. السلفة
+   * القديمة وتسويتها القديمة بلا قيد رجعي حتى لا يتغير ميزان
+   * v25، وتسوياتها الجديدة بعد v26 لها قيودها. */
+  /* جزء خصم السلفة الذي يقابل يومية عمال مستحقة لسه ما اترحّلتش:
+   * يقفل الأجور المستحقة 2060 بدل ما يعد التكلفة مرتين. بعد
+   * ترحيل اليومية يرجع الخصم لتكلفة المشروع مع صافي السند. */
+  function deductionAccrualMatchedPiasters(state, targetAdv, targetSt) {
+    const capacities = [...((state && state.labor) || [])]
+      .filter(r => !activePostingTx(state, 'labor', r.id))
+      .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) ||
+        String(a.id || '').localeCompare(String(b.id || '')))
+      .map(r => ({ workerId: r.workerId || null, projectId: r.projectId || null,
+        date: r.date || '',
+        left: Math.max(0, toPiasters(laborGross(r))) }));
+    const settlements = [];
+    for (const adv of (state && state.advances) || []) {
+      for (const st of advanceSettlementsRaw(adv)) {
+        if (st.type !== 'deduction' || st.legacySettlement) continue;
+        if (deductionIsBillingSettlement(state, adv, st)) continue;
+        settlements.push({ adv, st });
+      }
+    }
+    settlements.sort((a, b) =>
+      String(a.st.date || a.adv.date || '').localeCompare(String(b.st.date || b.adv.date || '')) ||
+      String(a.st.id || '').localeCompare(String(b.st.id || '')));
+    for (const item of settlements) {
+      let left = toPiasters(item.st.amount), matched = 0;
+      const projectId = item.st.projectId || item.adv.projectId || null;
+      for (const cap of capacities) {
+        if (left <= 0) break;
+        if (cap.projectId !== projectId || !(cap.left > 0)) continue;
+        const settleDate = item.st.date || item.adv.date || '';
+        if (cap.date && settleDate && settleDate < cap.date) continue;
+        if (cap.workerId && cap.workerId !== item.adv.partyId) continue;
+        const take = Math.min(left, cap.left);
+        cap.left -= take; left -= take; matched += take;
+      }
+      if (item.adv === targetAdv && item.st === targetSt) return matched;
+      if (targetSt && item.st.id && item.st.id === targetSt.id &&
+          item.adv.id === targetAdv.id) return matched;
+    }
+    return 0;
+  }
+  function buildAdvanceJournals(state, adv) {
+    if (!adv) return [];
+    const entries = [];
+    const party = byId(state.parties, adv.partyId);
+    const mk = (date, description, pairs, settlementId) => {
+      const lines = [];
+      for (const [code, debit, credit] of pairs) {
+        if (toPiasters(debit) === 0 && toPiasters(credit) === 0) continue;
+        lines.push({ code, account: chartNameOf(state, code),
+          debit: money(debit), credit: money(credit) });
+      }
+      const merged = {};
+      for (const l of lines) {
+        merged[l.code] = merged[l.code] ||
+          { code: l.code, account: l.account, debit: 0, credit: 0 };
+        merged[l.code].debit = money(merged[l.code].debit + l.debit);
+        merged[l.code].credit = money(merged[l.code].credit + l.credit);
+      }
+      const outLines = Object.values(merged)
+        .filter(l => toPiasters(l.debit) !== toPiasters(l.credit))
+        .map(l => toPiasters(l.debit) > toPiasters(l.credit)
+          ? { code: l.code, account: l.account,
+              debit: fromPiasters(toPiasters(l.debit) - toPiasters(l.credit)), credit: 0 }
+          : { code: l.code, account: l.account, debit: 0,
+              credit: fromPiasters(toPiasters(l.credit) - toPiasters(l.debit)) });
+      if (!outLines.length) return;
+      entries.push({
+        date, voucherNo: adv.voucherNo || '', description,
+        lines: outLines, advanceId: adv.id,
+        settlementId: settlementId || null, derived: true
+      });
+    };
+    if (advanceCashPosted(adv) && toPiasters(adv.amount) > 0) {
+      mk(adv.date, 'سلفة / عهدة لـ' + ((party && party.name) || '') +
+        (adv.purpose ? ' — ' + adv.purpose : ''),
+        [['1120', adv.amount, 0],
+         [accountCodeFor(state, adv.accountId), 0, adv.amount]], null);
+    }
+    for (const st of advanceSettlementsRaw(adv)) {
+      if (st.legacySettlement || !(toPiasters(st.amount) > 0)) continue;
+      const date = st.date || adv.date;
+      if (st.type === 'cash_return') {
+        mk(date, 'رد نقدي من عهدة ' + ((party && party.name) || ''),
+          [[accountCodeFor(state, st.accountId || adv.accountId), st.amount, 0],
+           ['1120', 0, st.amount]], st.id);
+      } else if (st.type === 'expense') {
+        mk(date, 'مصروف من عهدة ' + ((party && party.name) || '') +
+          (st.category ? ' — ' + st.category : ''),
+          [[(st.projectId || adv.projectId) ? '5010' : '5020', st.amount, 0],
+           ['1120', 0, st.amount]], st.id);
+      } else if (st.type === 'deduction') {
+        /* خصم من فاتورة/مستخلص مورد أو مقاول يقفل مستحقه، أما
+         * خصم مرتب/يومية فيقفل العهدة مقابل تكلفة الأجر نفسها
+         * (5010 للمشروع و5020 لغيره) ولا يختفي في حساب 1120. */
+        if (deductionIsBillingSettlement(state, adv, st)) {
+          mk(date, 'خصم عهدة من مستحق ' + ((party && party.name) || ''),
+            [[partyCodeFor(state, adv.partyId), st.amount, 0],
+             ['1120', 0, st.amount]], st.id);
+        } else {
+          const matched = deductionAccrualMatchedPiasters(state, adv, st);
+          const rest = Math.max(0, toPiasters(st.amount) - matched);
+          mk(date, 'خصم عهدة من مستحق ' + ((party && party.name) || ''),
+            [['2060', fromPiasters(matched), 0],
+             [(st.projectId || adv.projectId) ? '5010' : '5020',
+              fromPiasters(rest), 0],
+             ['1120', 0, st.amount]], st.id);
+        }
+      }
+    }
+    return entries;
+  }
+  /* قيد المدفوع السابق baseline: مقابل تمويل مالك/افتتاحي حتى
+   * يبقى حساب الجهة في الميزان مساويًا متبقيه الفعلي. يظهر فقط
+   * بعد التطبيع (baseline صريح) حتى لا يتغير ميزان بيانات خام. */
+  function buildBillingBaselineJournal(state, b) {
+    if (!b || b.status === 'rejected') return null;
+    if (b.legacyPaidBaseline === undefined || b.legacyPaidBaseline === null) return null;
+    const baseline = billingLegacyBaseline(state, b);
+    if (!(baseline > 0)) return null;
+    const partyCode = b.kind === 'client_cert' ? '1110'
+      : b.kind === 'contractor_cert' ? '2020' : '2010';
+    const lines = b.kind === 'client_cert'
+      ? [{ code: '3010', account: chartNameOf(state, '3010'), debit: baseline, credit: 0 },
+         { code: partyCode, account: chartNameOf(state, partyCode), debit: 0, credit: baseline }]
+      : [{ code: partyCode, account: chartNameOf(state, partyCode), debit: baseline, credit: 0 },
+         { code: '3010', account: chartNameOf(state, '3010'), debit: 0, credit: baseline }];
+    const party = byId(state.parties, b.partyId);
+    return {
+      date: b.date, voucherNo: b.number || '',
+      description: 'مدفوع سابق قبل سندات البرنامج' +
+        (party ? ' — ' + party.name : ''),
+      lines, billingId: b.id, derived: true, type: 'legacy_paid'
+    };
   }
 
   /* قيد المستخلص المحاسبي (وضع المحاسب فقط، متوازن دائمًا):
@@ -2648,12 +4351,59 @@
   }
   /* كل قيود وضع المحاسب: قيود السندات المحفوظة + قيود المستخلصات */
   function accountantJournal(state) {
-    const entries = (state.journal || []).slice()
-      .concat(openingJournalEntries(state))
-      .concat(manualJournalEntries(state));
+    /* قيود السندات تُشتق من السندات الحالية نفسها حتى تعكس أي
+     * تصحيح في طبيعة التخصيص أو جهته، ولا يبقى قيد محفوظ قديم
+     * برقم مختلف عن كشف الجهة والمشروع. القيود العكسية واليتيمة
+     * المحفوظة تفضل كما هي حتى لا يضيع أثر الإلغاء. */
+    const txIds = new Set(((state && state.transactions) || []).map(t => t.id));
+    const entries = [];
+    for (const tx of (state && state.transactions) || []) {
+      const e = buildJournal(state, tx);
+      if (e && e.lines && e.lines.length)
+        entries.push(Object.assign({}, e, { txId: tx.id, derived: true }));
+    }
+    for (const e of (state && state.journal) || []) {
+      if (e.type === 'reversal' || (e.txId && !txIds.has(e.txId)) ||
+          (!e.txId && !txIds.size)) entries.push(e);
+    }
+    entries.push(...openingJournalEntries(state), ...manualJournalEntries(state));
     for (const b of state.billings || []) {
       const e = buildBillingJournal(state, b);
       if (e) entries.push(e);
+      const be = buildBillingBaselineJournal(state, b);
+      if (be) entries.push(be);
+    }
+    for (const adv of state.advances || [])
+      for (const e of buildAdvanceJournals(state, adv)) entries.push(e);
+    /* استحقاق يوميات العمال والمصروفات الدورية المستحقة قبل
+     * الترحيل: تكلفة مقابل أجور/مصروفات مستحقة، وتختفي عند
+     * الترحيل لتحل محلها سندات الصرف بلا ازدواج. */
+    for (const row of state.labor || []) {
+      if (activePostingTx(state, 'labor', row.id)) continue;
+      const gross = laborGross(row);
+      if (!(gross > 0)) continue;
+      entries.push({ date: row.date || todayStr(), voucherNo: '',
+        description: 'استحقاق يومية عمال لسه ما اترحّلتش',
+        lines: [
+          { code: '5010', account: chartNameOf(state, '5010'), debit: gross, credit: 0 },
+          { code: '2060', account: chartNameOf(state, '2060'), debit: 0, credit: gross }
+        ], laborId: row.id, derived: true, type: 'labor_accrual' });
+    }
+    for (const rec of state.recurring || []) {
+      const info = recurringDueInfo(state, rec, todayStr());
+      if (!info.isDue || !(Number(rec.amount) > 0)) continue;
+      const category = String(rec.category || '').trim();
+      const debitCode = (!rec.projectId || category === 'إيجارات' ||
+        category === 'إيجار مقر' || category === 'مصروفات إدارية' ||
+        category === 'ضرائب ورسوم') ? '5020' : '5010';
+      entries.push({ date: info.dueDate, voucherNo: '',
+        description: 'استحقاق مصروف دوري: ' + (rec.name || ''),
+        lines: [
+          { code: debitCode, account: chartNameOf(state, debitCode),
+            debit: money(rec.amount), credit: 0 },
+          { code: '2070', account: chartNameOf(state, '2070'),
+            debit: 0, credit: money(rec.amount) }
+        ], recurringId: rec.id, derived: true, type: 'recurring_accrual' });
     }
     /* قيود حركات المخزن (v14، وضع المحاسب فقط): صرف مدين تكلفة
      * مشروع دائن مخزون، مرتجع العكس، وارد بلا مورد (افتتاحي)
@@ -3490,12 +5240,29 @@
       addOut(rem, b.dueDate || null);
       owedByParty[b.partyId] = (owedByParty[b.partyId] || 0) + toPiasters(rem);
     }
-    const openChecks = (state.checks || []).filter(c =>
-      !['cleared', 'bounced', 'cancelled', 'paid', 'cashed'].includes(c.status || 'pending') &&
-      !isPosted(state, 'check', c.id));
+    const openChecks = (state.checks || []).filter(c => isOpenCheck(state, c));
+    /* شيك مرتبط بمستخلص: متبقي مستخلصه نفسه هو الغطاء أولًا،
+     * ثم باقي مستحقات نفس الجهة، والزائد فقط تدفق إضافي. */
+    const billingPool = {};
+    for (const b of state.billings || []) {
+      if (b.status === 'rejected' || b.archived) continue;
+      billingPool[b.id] = toPiasters(billingRemaining(state, b));
+    }
     for (const c of openChecks) {
-      const amt = toPiasters(c.amount);
+      let amt = toPiasters(c.amount);
       if (!(amt > 0)) continue;
+      if (c.billingId && billingPool[c.billingId] !== undefined) {
+        const coveredByBilling = Math.min(amt,
+          Math.max(0, billingPool[c.billingId]));
+        billingPool[c.billingId] -= coveredByBilling;
+        amt -= coveredByBilling;
+        const partyPool = c.direction === 'in'
+          ? clientRemainingByParty : owedByParty;
+        if (partyPool[c.partyId] !== undefined)
+          partyPool[c.partyId] = Math.max(0,
+            partyPool[c.partyId] - coveredByBilling);
+        if (!(amt > 0)) continue;
+      }
       if (c.direction === 'in') {
         const covered = Math.min(amt, clientRemainingByParty[c.partyId] || 0);
         clientRemainingByParty[c.partyId] = (clientRemainingByParty[c.partyId] || 0) - covered;
@@ -3542,7 +5309,7 @@
         project: pr, summary: s,
         contractValue: s.contractValue,
         plannedCost: s.plannedCost, actualCost: s.actualCost,
-        materialsCost: s.materialsCost, cashPaid: s.paid,
+        materialsCost: s.materialsCost, cashPaid: s.cashPaid,
         costPctOfContract: pct(s.actualCost, s.contractValue),
         executedValue: progress.executedValue,
         boqTotal: progress.totalValue,
@@ -3608,13 +5375,30 @@
       r.projectName = r.projectId ? ((byId(state.projects, r.projectId) || {}).name || '') : '';
       rows.push(r);
     };
+    /* شيك مرتبط بمستخلص له تنبيه بمتبقيه: التنبيه للزائد بس
+     * حتى لا يتضاعف الإجمالي، ولو المستخلص بلا تاريخ تنبيه
+     * يظهر الشيك كاملًا بتاريخه. */
+    const billingAlertPool = {};
+    for (const b of state.billings || []) {
+      if (b.status === 'rejected' || b.archived) continue;
+      if (!b.dueDate || String(b.dueDate).slice(0, 10) > until) continue;
+      billingAlertPool[b.id] = toPiasters(billingRemaining(state, b));
+    }
     for (const c of state.checks || []) {
-      if (['cleared','bounced','cancelled','paid','cashed'].includes(c.status || 'pending')) continue;
-      if (isPosted(state, 'check', c.id)) continue;
+      if (!isOpenCheck(state, c)) continue;
+      let amount = money(c.amount);
+      if (c.billingId && billingAlertPool[c.billingId] !== undefined) {
+        const covered = Math.min(toPiasters(amount),
+          Math.max(0, billingAlertPool[c.billingId]));
+        billingAlertPool[c.billingId] -= covered;
+        amount = fromPiasters(toPiasters(amount) - covered);
+        if (!(amount > 0.005)) continue;
+      }
       push({ type:'check', id:c.id, view:'checks',
         label:(c.direction === 'in' ? 'شيك وارد' : 'شيك صادر') + (c.checkNo ? ' رقم ' + c.checkNo : ''),
-        amount:c.amount, dueDate:c.dueDate, partyId:c.partyId, projectId:c.projectId,
-        direction:c.direction === 'in' ? 'in' : 'out' });
+        amount, dueDate:c.dueDate, partyId:c.partyId, projectId:c.projectId,
+        direction:c.direction === 'in' ? 'in' : 'out',
+        billingId:c.billingId || null });
     }
     for (const b of state.billings || []) {
       if (b.status === 'rejected' || b.archived) continue;
@@ -3738,6 +5522,21 @@
           (byId(state.parties, al.partyId)||{}).name || 'جهة', al.amount);
       }
     }
+    for (const adv of state.advances || []) {
+      for (const st of advanceSettlementsRaw(adv)) {
+        if (st.legacySettlement) continue;
+        if (st.type !== 'expense' && st.type !== 'deduction') continue;
+        const date = String(st.date || adv.date || '').slice(0, 10);
+        if (!date || date < from30 || date > today) continue;
+        const category = st.category || 'تسويات عهد';
+        addExpense(expenseByCategory, category, category, st.amount);
+        const projectId = st.projectId || adv.projectId;
+        if (projectId) addExpense(expenseByProject, projectId,
+          (byId(state.projects, projectId) || {}).name || 'مشروع', st.amount);
+        if (adv.partyId) addExpense(expenseByParty, adv.partyId,
+          (byId(state.parties, adv.partyId) || {}).name || 'جهة', st.amount);
+      }
+    }
     const top = (map) => Object.values(map)
       .map(r=>({id:r.id,label:r.label,amount:fromPiasters(r.amount)}))
       .sort((a,b)=>b.amount-a.amount).slice(0,5);
@@ -3793,6 +5592,19 @@
         if (al.projectId !== projectId) continue;
         const c = al.category || tx.category || 'أخرى';
         out[c] = (out[c] || 0) + toPiasters(al.amount);
+      }
+    }
+    for (const adv of state.advances || []) {
+      for (const st of advanceSettlementsRaw(adv)) {
+        if ((st.type !== 'expense' && st.type !== 'deduction') ||
+            st.legacySettlement) continue;
+        if ((st.projectId || adv.projectId || null) !== projectId) continue;
+        let category = st.category || 'أخرى';
+        if (st.budgetItemId) {
+          const budget = byId(state.budgets, st.budgetItemId);
+          if (budget) category = budget.category;
+        }
+        out[category] = (out[category] || 0) + toPiasters(st.amount);
       }
     }
     for (const k of Object.keys(out)) out[k] = fromPiasters(out[k]);
@@ -4108,12 +5920,42 @@
         typeLabel: 'سلفة / عهدة', date: a.date, number: a.voucherNo || '',
         description: a.purpose || 'سلفة / عهدة', amount: a.amount,
         direction: 'out', partyIds: [a.partyId], projectIds: [a.projectId],
-        statusLabel: isSettledAdvance(a) ? 'اتسوّت بالكامل'
-          : settled > 0 ? 'اتسوّى جزء وباقي ' + fmt(money(a.amount - settled))
-          : 'لسه مفتوحة'
+        accountNames: [accountNameOf(a.accountId)],
+        cash: advanceCashPosted(a),
+        statusLabel: (isLegacyAdvance(a) ? 'قديمة / افتتاحية — ' : '') +
+          (isSettledAdvance(a) ? 'اتسوّت بالكامل'
+          : settled > 0 ? 'اتسوّى جزء وباقي ' + fmt(advanceOpen(a))
+          : 'لسه مفتوحة')
       });
-      if (settled > 0) push({
+      const settlements = advanceSettlementsRaw(a);
+      if (settlements.length) {
+        for (const st of settlements) push({
+          type: 'advanceSettlement', group: 'advance', id: st.id,
+          advanceId: a.id, settlementId: st.id,
+          typeLabel: st.legacySettlement ? 'تسوية سابقة لسلفة / عهدة'
+            : ({ expense: 'تسوية عهدة بمصروف',
+                cash_return: 'رد نقدي من عهدة',
+                deduction: 'تسوية عهدة بالخصم من المستحق' }[st.type] ||
+              'تسوية سلفة / عهدة'),
+          date: st.date || a.settledDate || a.date,
+          number: a.voucherNo || '',
+          description: (st.category || '') +
+            (st.notes ? ' — ' + st.notes : '') +
+            (a.purpose ? ' — من عهدة: ' + a.purpose : ''),
+          amount: st.amount,
+          direction: st.type === 'expense' ? 'out' : 'in',
+          partyIds: [a.partyId],
+          projectIds: [st.projectId || a.projectId],
+          accountNames: [accountNameOf(st.accountId)],
+          cash: st.type === 'cash_return' && !st.legacySettlement,
+          statusLabel: st.legacySettlement ? 'تسوية قبل v26'
+            : st.type === 'cash_return' ? 'رجعت نقدًا للحساب'
+            : st.type === 'deduction' ? 'اتخصمت من المستحق بلا نقدية'
+            : 'اتصرفت على المشروع بلا نقدية'
+        });
+      } else if (settled > 0) push({
         type: 'advanceSettlement', group: 'advance', id: a.id,
+        advanceId: a.id,
         typeLabel: 'تسوية سلفة / عهدة', date: a.settledDate || a.date,
         number: a.voucherNo || '',
         description: 'تسوية من سلفة ' + (a.voucherNo || '') +
@@ -4387,20 +6229,39 @@
     if (type === 'transaction') {
       const tx = find('transactions');
       if (!tx) return 'الحركة مش موجودة';
-      if (tx.cancelled) return 'السند ده ملغي أصلًا وقيده العكسي متسجل';
-      return null;
+      return postedTxCancelError(state, tx);
     }
     if (type === 'advance') {
       const a = find('advances');
       if (!a) return 'السلفة مش موجودة';
-      return period(a.date, 'حذف سلفة / عهدة') ||
-        (settledValue(a) > 0 ? period(a.settledDate, 'حذف سلفة مسوّاة') : null);
+      let err = period(a.date, 'حذف سلفة / عهدة');
+      if (err) return err;
+      for (const st of advanceSettlementsRaw(a)) {
+        if (st.legacySettlement) continue;
+        err = period(st.date || a.settledDate, 'حذف سلفة مسوّاة');
+        if (err) return err;
+      }
+      return settledValue(a) > 0 && !advanceSettlementsRaw(a).length
+        ? period(a.settledDate, 'حذف سلفة مسوّاة') : null;
     }
     if (type === 'advanceSettlement') {
-      const a = find('advances');
+      /* المعرف قد يكون معرف التسوية نفسها (v26) أو معرف السلفة
+       * في الحركات القديمة بلا تسويات مفصلة. */
+      let a = find('advances');
+      let st = null;
+      if (!a) {
+        a = (state.advances || []).find(x =>
+          advanceSettlementsRaw(x).some(y => y.id === id));
+        if (a) st = advanceSettlementsRaw(a).find(y => y.id === id);
+      } else {
+        st = advanceSettlementsRaw(a).find(y => y.id === id) || null;
+      }
       if (!a) return 'السلفة مش موجودة';
-      if (!(settledValue(a) > 0)) return 'مفيش تسوية مسجلة على السلفة دي';
-      return period(a.settledDate || a.date, 'إلغاء تسوية سلفة');
+      if (!st && !(settledValue(a) > 0)) return 'مفيش تسوية مسجلة على السلفة دي';
+      if (st && st.legacySettlement)
+        return 'دي تسوية سابقة من قبل v26 — تعديلها يكون من السلفة نفسها';
+      return period((st && st.date) || a.settledDate || a.date,
+        'إلغاء تسوية سلفة');
     }
     if (type === 'labor') {
       const r = find('labor');
@@ -4734,18 +6595,36 @@
   }
   /* ربط أكشن الحفظ بقسمه وعمليته. exists = السجل موجود أصلًا
    * (تعديل) ولا جديد (تسجيل). يرجع قائمة [قسم، عملية] أو
-   * {adminOnly:true} أو null لأكشن مش محتاج صلاحية قسم. */
+   * {adminOnly:true} أو null لأكشن قراءة/دخول.
+   * قواعد v26: فلوس صاحب الشركة قسمها owner لا السندات؛ أرشفة
+   * جهة قسمها حسب نوعها؛ النسخة الاحتياطية الكاملة (يدوية/
+   * مشفرة/مجدولة واختيار مجلدها) للمدير فقط لأنها تحمل كل
+   * البيانات، بينما تصدير/طباعة قسم بعينه بصلاحية القسم نفسه؛
+   * وحذف حركة يحتاج قسم كل الحركات وقسمها الأصلي معًا. */
   function actionPermissions(action, data, exists) {
     data = data || {};
     const item = data.item || data.tx || {};
     const op = exists ? 'edit' : 'create';
     const partySection = { client: 'clients', supplier: 'suppliers',
       contractor: 'contractors', employee: 'employees', worker: 'workers' };
+    const txKind = item.kind || data.kind || data.txKind || data.existingKind || '';
+    const isOwnerTx = txKind === 'owner_in' || txKind === 'owner_out';
+    const knownSection = (sec, fallback) =>
+      PERMISSION_SECTIONS.some(x => x.id === sec) ? sec : fallback;
     switch (action) {
-      case 'saveVoucher': case 'saveTransfer': return [['vouchers', op]];
-      case 'cancelVoucher': return [['vouchers', 'delete']];
-      case 'deleteMovement':
-        return [['movements', 'delete']]; /* القسم الأصلي يتحقق منه deleteMovement نفسه */
+      case 'getState': case 'login': case 'logout': return null;
+      case 'saveVoucher':
+        return isOwnerTx ? [['owner', op]] : [['vouchers', op]];
+      case 'saveTransfer': return [['vouchers', op]];
+      case 'cancelVoucher':
+        return isOwnerTx ? [['owner', 'delete']] : [['vouchers', 'delete']];
+      case 'deleteMovement': {
+        let section = movementSectionOf(data.type);
+        if (data.type === 'transaction' && isOwnerTx) section = 'owner';
+        const out = [['movements', 'delete']];
+        if (section && section !== 'movements') out.push([section, 'delete']);
+        return out;
+      }
       case 'updateRetentionRelease':
         return [['guarantees', 'edit'], ['vouchers', 'edit']];
       case 'savePurchaseOrder': return [['purchasing', 'edit']];
@@ -4784,6 +6663,8 @@
         return [[attachmentSection(data.entityType, data.entityKind), 'create']];
       case 'deleteAttachment':
         return [[attachmentSection(data.entityType, data.entityKind), 'delete']];
+      case 'openAttachment':
+        return [[attachmentSection(data.entityType, data.entityKind), 'view']];
       case 'closePeriod': case 'openPeriod': return [['accountant', 'edit']];
       case 'saveOpeningEntry': return [['accountant', op]];
       case 'deleteOpeningEntry': return [['accountant', 'delete']];
@@ -4791,8 +6672,12 @@
       case 'deleteChartAccount': return [['accountant', 'delete']];
       case 'saveManualEntry': return [['accountant', op]];
       case 'deleteManualEntry': return [['accountant', 'delete']];
-      case 'archiveItem': return [[tablePermissionSection(data.table), 'edit']];
-      case 'deleteItem': return [[tablePermissionSection(data.table), 'delete']];
+      case 'archiveItem': case 'deleteItem': {
+        const kind = data.kind || data.entityKind || item.kind ||
+          data.existingKind || '';
+        return [[tablePermissionSection(data.table, kind),
+          action === 'archiveItem' ? 'edit' : 'delete']];
+      }
       case 'importParties': {
         const section = partySection[data.kind] || 'clients';
         return data.duplicateMode === 'update'
@@ -4805,17 +6690,22 @@
       case 'importChartAccounts':
         return data.duplicateMode === 'update'
           ? [['accountant', 'import'], ['accountant', 'edit']] : [['accountant', 'import']];
-      case 'recordExport': {
-        const section = String(data.section || 'settings');
-        return [[section, 'export']];
-      }
-      case 'recordPrint': {
-        const section = String(data.section || 'vouchers');
-        return [[section, 'print']];
-      }
+      case 'recordExport':
+        return [[knownSection(String(data.section || ''), 'settings'), 'export']];
+      case 'recordPrint':
+        return [[knownSection(String(data.section || ''), 'vouchers'), 'print']];
       case 'exportBackup': case 'exportEncryptedBackup': case 'manualBackup':
-        return [['settings', 'create']];
-      case 'saveSettings': return [['settings', 'edit']];
+      case 'runScheduledBackup': case 'chooseBackupFolder':
+        return { adminOnly: true };
+      case 'saveSettings': {
+        const changed = Array.isArray(data.changedKeys) ? data.changedKeys : [];
+        const sensitive = ['users', 'appUsers', 'backupSchedule',
+          'openPasswordHash', 'wipePasswordHash', 'closedThrough'];
+        if (data.sensitive === true ||
+            changed.some(k => sensitive.includes(k)))
+          return { adminOnly: true };
+        return [['settings', 'edit']];
+      }
       case 'setupPasswords': case 'changePasswords': case 'wipeAll':
       case 'importBackup': case 'seedDemo': case 'saveUser': case 'deleteUser':
         return { adminOnly: true };
@@ -4830,11 +6720,137 @@
       check:'checks', advance:'advances', guarantee:'guarantees',
       goodsReceipt:'purchasing', purchaseOrder:'purchasing' })[entityType] || 'reports';
   }
-  function tablePermissionSection(table) {
-    return ({ parties: 'clients', projects: 'projects', billings: 'billings',
+  function tablePermissionSection(table, kind) {
+    if (table === 'parties')
+      return ({ client: 'clients', supplier: 'suppliers',
+        contractor: 'contractors', employee: 'employees',
+        worker: 'workers' })[kind] || 'clients';
+    return ({ projects: 'projects', billings: 'billings',
       materials: 'warehouse', accounts: 'accounts', checks: 'checks',
       advances: 'advances', labor: 'labor', guarantees: 'guarantees',
-      recurring: 'recurring', budgets: 'projects' })[table] || 'settings';
+      retentionReleases: 'guarantees', recurring: 'recurring',
+      budgets: 'projects', boqItems: 'projects', changeOrders: 'projects',
+      transactions: 'vouchers', stockMoves: 'warehouse',
+      purchaseRequests: 'purchasing', quotations: 'purchasing',
+      purchaseOrders: 'purchasing', goodsReceipts: 'purchasing',
+      cashCounts: 'treasury', attachments: 'reports',
+      auditLog: 'accountant', openingEntries: 'accountant',
+      manualEntries: 'accountant', chartAccounts: 'accountant',
+      journal: 'accountant' })[table] || 'settings';
+  }
+
+  /* ---------- فلترة الحالة حسب صلاحيات المستخدم (v26) ----------
+   * المنع في البيانات نفسها لا إخفاء الشاشة: جدول بلا صلاحية
+   * عرض يرجع فاضيًا، والجهات تتفلتر بنوعها، وسندات صاحب الشركة
+   * بقسم owner وحده، والمرفقات بقسم سجلها وبلا بيانات ملف أو
+   * مسار، وسجل التدقيق لوضع المحاسب فقط، والمستخدمون والنسخ
+   * الاحتياطي وكلمات السر لا تخرج لغير المدير أبدًا. الإعدادات
+   * الأساسية والهوية والإهداء والتواصل تفضل ظاهرة. قسم
+   * movements/reports/dues/home وحده لا يمنح جداول تحته. */
+  const STATE_TABLE_SECTIONS = {
+    accounts: 'accounts', projects: 'projects', budgets: 'projects',
+    boqItems: 'projects', changeOrders: 'projects',
+    billings: 'billings', checks: 'checks', advances: 'advances',
+    labor: 'labor', guarantees: 'guarantees',
+    retentionReleases: 'guarantees', recurring: 'recurring',
+    materials: 'warehouse', stockMoves: 'warehouse',
+    purchaseRequests: 'purchasing', quotations: 'purchasing',
+    purchaseOrders: 'purchasing', goodsReceipts: 'purchasing',
+    cashCounts: 'treasury', journal: 'accountant',
+    openingEntries: 'accountant', manualEntries: 'accountant',
+    chartAccounts: 'accountant', auditLog: 'accountant'
+  };
+  const PARTY_KIND_SECTIONS = { client: 'clients', supplier: 'suppliers',
+    contractor: 'contractors', employee: 'employees', worker: 'workers' };
+  function scrubSensitive(value, isAdmin) {
+    if (Array.isArray(value)) return value.map(v => scrubSensitive(v, isAdmin));
+    if (!value || typeof value !== 'object') return value;
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (/password|passwd|secret|token|salt/i.test(k)) continue;
+      if (/hash$/i.test(k) && typeof v === 'string') continue;
+      if (!isAdmin && (k === 'dataBase64' || k === 'storedName' ||
+          k === 'filePath' || k === 'path')) continue;
+      out[k] = scrubSensitive(v, isAdmin);
+    }
+    return out;
+  }
+  function filterStateForUser(state, user) {
+    const src = state && typeof state === 'object' ? state : {};
+    const isAdmin = !!user && user.role === 'admin' && user.active !== false;
+    const loggedIn = !!user && user.active !== false;
+    const canView = (section) => isAdmin || (loggedIn && userCan(user, section, 'view'));
+    const settings = (src.settings && typeof src.settings === 'object')
+      ? src.settings : {};
+    const basicSettings = {};
+    for (const k of ['companyName', 'appName', 'developerName', 'contactName',
+        'contactPhone', 'dedication', 'about', 'hasOpenPassword',
+        'hasWipePassword', 'idleLockMinutes', 'uiZoom', 'uiFont', 'uiLang',
+        'deliveryAlertDays', 'actorName', 'taxRates']) {
+      if (settings[k] !== undefined) basicSettings[k] = settings[k];
+    }
+    if (loggedIn) {
+      basicSettings.closedThrough = settings.closedThrough || '';
+      basicSettings.currentUser = {
+        id: user.id || null, name: user.name || '',
+        username: user.username || user.name || '',
+        role: user.role || 'user', active: user.active !== false,
+        permissions: isAdmin ? undefined : normalizePermissions(user.permissions)
+      };
+      if (basicSettings.currentUser.permissions === undefined)
+        delete basicSettings.currentUser.permissions;
+    }
+    if (isAdmin) {
+      const full = scrubSensitive(JSON.parse(JSON.stringify(src)), true);
+      full.settings = Object.assign({}, full.settings || {}, basicSettings,
+        { users: scrubSensitive((settings.users || []).map(u => ({
+            id: u.id, name: u.name, username: u.username || u.name,
+            active: u.active !== false,
+            permissions: normalizePermissions(u.permissions)
+          })), true),
+          backupSchedule: settings.backupSchedule,
+          lastBackupAt: settings.lastBackupAt,
+          lastScheduledBackupAt: settings.lastScheduledBackupAt,
+          lastScheduledBackupPath: settings.lastScheduledBackupPath,
+          lastScheduledBackupError: settings.lastScheduledBackupError,
+          fxRates: settings.fxRates });
+      for (const k of Object.keys(full.settings))
+        if (full.settings[k] === undefined) delete full.settings[k];
+      return full;
+    }
+    const out = { settings: basicSettings };
+    if (canView('accounts') || canView('reports'))
+      out.settings.fxRates = settings.fxRates || {};
+    for (const table of IMPORT_TABLES.concat(['journal'])) {
+      if (table === 'parties' || table === 'transactions' ||
+          table === 'attachments') continue;
+      const section = STATE_TABLE_SECTIONS[table];
+      out[table] = section && canView(section) && Array.isArray(src[table])
+        ? scrubSensitive(JSON.parse(JSON.stringify(src[table])), false) : [];
+    }
+    const anyPartySection = Object.values(PARTY_KIND_SECTIONS)
+      .some(sec => canView(sec));
+    out.parties = Array.isArray(src.parties) ? src.parties
+      .filter(p => {
+        const sec = PARTY_KIND_SECTIONS[p && p.kind];
+        return sec ? canView(sec) : anyPartySection;
+      })
+      .map(p => scrubSensitive(JSON.parse(JSON.stringify(p)), false)) : [];
+    out.transactions = Array.isArray(src.transactions) ? src.transactions
+      .filter(tx => (tx.kind === 'owner_in' || tx.kind === 'owner_out')
+        ? canView('owner') : canView('vouchers'))
+      .map(tx => scrubSensitive(JSON.parse(JSON.stringify(tx)), false)) : [];
+    out.attachments = Array.isArray(src.attachments) ? src.attachments
+      .filter(a => {
+        let kind = a.entityKind;
+        if (a.entityType === 'party' && !kind) {
+          const party = byId(src.parties, a.entityId);
+          kind = party && party.kind;
+        }
+        return canView(attachmentSection(a.entityType, kind));
+      })
+      .map(a => scrubSensitive(JSON.parse(JSON.stringify(a)), false)) : [];
+    return out;
   }
 
   /* ---------- مكتبة خطوط ولغة واجهة (v18) ----------
@@ -4864,18 +6880,30 @@
   const normalizeUiLang = (v) => v === 'en' ? 'en' : 'ar';
 
   return {
-    fmt, money, toPiasters, fromPiasters, byId,
+    fmt, fmtCount, money, toPiasters, fromPiasters, byId,
     accountBalance, accountMovements, totalLiquidity,
     partyBalance, projectSummary, statementFor, projectCodeOf,
+    allocationNature, allocationIsDirect, deductionIsBillingSettlement,
+    homeTotals, extraPayablePiasters,
     statementProjectTotals, statementPartyTotals,
     filterStatementByProject, filterStatementByParty,
     STATEMENT_PRESETS, statementPeriodRange, accountStatement,
     totalsByPeriod, bankMovement, periodKey,
-    overdueClients, obligations, aging, canSpend,
+    overdueClients, obligations, aging, canSpend, isOpenCheck,
+    linkedCheckExcess, CHECK_CLOSED_STATUS,
     DENOMINATIONS, countCash,
     CHART, buildJournal, journalBalanced, trialBalance, validateVoucher,
     BACKUP_VERSION, localDate, addDays, isDateStr,
-    settledValue, isSettledAdvance, billingNetOf, billingPaid, billingRemaining,
+    settledValue, isSettledAdvance, advanceOpen, advanceCashPosted,
+    isLegacyAdvance, advanceSettlementTotals, normalizeAdvance,
+    validateAdvance, prepareAdvance, addAdvanceSettlement,
+    ADVANCE_SETTLEMENT_TYPES, advanceSettlementsRaw, settlementPiasters,
+    validateCheck, prepareCheck, CHECK_STATUS,
+    normalizeCheck, normalizeBilling, normalizeStateV26,
+    billingNetOf, billingPaid, billingRemaining, billingLegacyBaseline,
+    billingStatusOf, billingPaidPiasters, billingAllocationsPiasters,
+    billingDeductionPiasters, billingBaselinePiasters,
+    billingPoolAllocations, billingPoolPiasters,
     PARTY_CODE_PREFIX, nextPartyCode, assignPartyCode, ensurePartyCodes,
     nextAdvanceNo, advanceSummary,
     projectBalance, validateImportBackup, IMPORT_TABLES,
@@ -4893,13 +6921,16 @@
     changeOrderTotal, approvedChangeOrders, approvedChangeTotal, validateChangeOrder,
     retentionAmountOf, retentionSummary, buildRetentionRelease,
     subcontractorGross, subcontractorStatement, prepareBilling,
-    buildBillingJournal, accountantJournal,
+    buildBillingJournal, buildAdvanceJournals, buildBillingBaselineJournal,
+    accountantJournal,
     CURRENCIES, currencyCodeOf, currencyLabel, isEgpAccount,
     liquidityByCurrency, lineEgpAmount, txEgpTotal, convertedLiquidity,
     ATTACHMENT_ENTITY_TYPES, ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_BYTES_BROWSER,
     ATTACHMENT_MIMES, validateAttachmentMeta, attachmentsFor,
     AUDIT_ACTION_LABELS, AUDIT_ENTITY_LABELS, makeAuditEntry, filterAuditLog,
-    closedThroughOf, isDateClosed, periodCloseError,
+    closedThroughOf, isDateClosed, periodCloseError, periodChangeError,
+    validateSourceRef, sourceRefTarget, postedTxEditError,
+    postedTxCancelError, txCancelError, txEditError,
     buildReversalEntry, validateOpeningEntry, openingJournalEntries, accountLedger,
     CHART_TYPES, effectiveChart, chartNameOf, validateChartAccount,
     chartAccountUsed, chartAccountDeleteError, financialStatements,
@@ -4929,6 +6960,7 @@
     UI_ZOOM_LEVELS, normalizeUiZoom, stepUiZoom,
     PERMISSION_SECTIONS, PERMISSION_ACTIONS, normalizePermissions, attachmentSection,
     defaultUserPermissions, userCan, permissionError, actionPermissions,
+    filterStateForUser, STATE_TABLE_SECTIONS, SOURCE_REF_TABLES,
     tablePermissionSection, sectionLabel, permissionActionLabel,
     UI_FONTS, normalizeUiFont, normalizeUiLang,
     DEFAULT_DELIVERY_ALERT_DAYS, normalizeDeliveryAlertDays,

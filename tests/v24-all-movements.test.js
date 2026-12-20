@@ -174,7 +174,7 @@ test('v24 صلاحيات: قسم كل الحركات والقسم الأصلي',
   assert.ok(Logic.PERMISSION_SECTIONS.some(x => x.id === 'movements'));
   assert.deepStrictEqual(
     Logic.actionPermissions('deleteMovement', { type: 'labor' }, true),
-    [['movements', 'delete']]);
+    [['movements', 'delete'], ['labor', 'delete']]);
   assert.strictEqual(Logic.movementSectionOf('labor'), 'labor');
   assert.strictEqual(Logic.movementSectionOf('goodsReceipt'), 'purchasing');
   assert.deepStrictEqual(
@@ -219,6 +219,7 @@ test('v24 قاعدة بيانات: صاحب شركة وسلفة وتسوية و�
   assert.strictEqual(r.state.transactions.find(t => t.id === ownerTx.id).cancelled, true);
   // سلفة + تسوية جزئية، حذف التسوية يرجعها مفتوحة، وحذف السلفة يشيلها
   r = ok('saveAdvance', { item: { partyId: emp.id, projectId: proj.id,
+    accountId: acc.id, paymentMethod: 'كاش', cashPosted: true,
     date: '2026-12-20', amount: 9000, settled: 4000,
     settledDate: '2026-12-21', purpose: 'عهدة اختبار' } });
   const adv = r.state.advances.find(a => a.purpose === 'عهدة اختبار');

@@ -3,118 +3,263 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>برنامج إدارة ومحاسبة شركات المقاولات</title>
-<meta name="description" content="برنامج ويندوز كامل لإدارة ومحاسبة شركات المقاولات لجهاز واحد دون إنترنت، بلغة بسيطة لغير المحاسب. مجاني صدقة جارية.">
+<title>برنامج إدارة ومحاسبة شركات المقاولات — معايا كام؟ ليا كام؟ عليا كام؟</title>
+<meta name="description" content="برنامج ويندوز كامل لإدارة ومحاسبة شركات المقاولات لجهاز واحد دون إنترنت، بلغة بسيطة لغير المحاسب. مشاريع ومستخلصات ومقايسات وخزينة وبنوك وكل الحركات في شاشة واحدة. مجاني بالكامل صدقة جارية.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;700;800;900&display=swap" rel="stylesheet">
 <style>
-:root{--navy:#071a3a;--blue:#0a2a5e;--sky:#38bdf8;--green:#16a34a;--red:#dc2626;--gold:#f59e0b;--bg:#f4f7fb;--ink:#12233f;--muted:#5b6b82;--card:#fff;--line:#dbe7f3}
-*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:Tahoma,Arial,sans-serif;background:var(--bg);color:var(--ink);line-height:1.9}
-a{color:#075985}.wrap{max-width:1120px;margin:auto;padding:0 20px}
-.hero{background:radial-gradient(circle at 15% 10%,#0369a1 0,transparent 34%),linear-gradient(135deg,var(--navy),var(--blue) 62%,#075985);color:#fff;padding:64px 0 54px;overflow:hidden}
-.badge{display:inline-block;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.35);padding:4px 14px;border-radius:999px;font-weight:bold}
-h1{font-size:clamp(2.2rem,6vw,4.3rem);line-height:1.35;margin:18px 0 8px}h2{font-size:clamp(1.7rem,4vw,2.5rem);line-height:1.45;margin:0 0 12px}h3{margin:0 0 8px;font-size:1.2rem}
-.lead{font-size:clamp(1.05rem,2.5vw,1.35rem);max-width:880px;color:#e0f2fe}.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:26px}
-.btn{display:inline-block;text-decoration:none;font-weight:bold;border-radius:14px;padding:12px 22px;background:#fff;color:var(--navy);box-shadow:0 8px 24px rgba(0,0,0,.18)}
-.btn.alt{background:transparent;color:#fff;border:2px solid rgba(255,255,255,.65);box-shadow:none}.btn.green{background:var(--green);color:#fff}
-section{padding:58px 0}.kicker{color:#075985;font-weight:bold}.muted{color:var(--muted)}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px;margin-top:26px}.card{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:22px;box-shadow:0 8px 28px rgba(7,26,58,.06)}
-.icon{font-size:2rem;line-height:1.2}.num{width:42px;height:42px;border-radius:50%;display:grid;place-items:center;background:#0284c7;color:#fff;font-weight:bold;font-size:1.25rem;margin-bottom:12px}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:18px;margin-top:28px}.kpi{background:#fff;color:var(--ink);border-radius:20px;padding:22px}.kpi b{font-size:1.45rem}.kpi span{display:block;color:var(--muted)}
-.shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:22px;margin-top:26px}figure{margin:0;background:#fff;border:1px solid var(--line);border-radius:20px;padding:12px;box-shadow:0 10px 30px rgba(7,26,58,.08)}figure img{width:100%;height:auto;display:block;border-radius:13px}figcaption{padding:10px 6px 2px;color:var(--muted)}
-.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px;margin-top:26px}.note{background:#fff7ed;border:1px solid #fed7aa;border-radius:16px;padding:16px 20px}
-details{background:#fff;border:1px solid var(--line);border-radius:16px;padding:16px 20px;margin:12px 0}summary{cursor:pointer;font-weight:bold;font-size:1.08rem}
-.dedication{background:linear-gradient(135deg,#fff7ed,#eff6ff);border:1px solid #bae6fd;text-align:center;border-radius:26px;padding:38px 24px}.dedication p{font-size:1.2rem;max-width:850px;margin:10px auto}
-footer{background:var(--navy);color:#dbeafe;padding:30px 0;text-align:center}footer a{color:#7dd3fc}
-@media(max-width:600px){section{padding:42px 0}.hero{padding-top:42px}.btn{width:100%;text-align:center}}
+:root{--navy:#04122e;--navy2:#0a2a5e;--gold:#f5b01e;--gold2:#ff7a18;--green:#16c76a;--green2:#059669;--sky:#38bdf8;--ink:#10203f;--muted:#5b6b82;--bg:#f3f7ff;--card:#fff;--line:#dbe7f8;--r:24px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:Cairo,Tahoma,Arial,sans-serif;background:var(--bg);color:var(--ink);line-height:1.85;overflow-x:hidden}
+::selection{background:var(--gold);color:var(--navy)}
+.wrap{max-width:1180px;margin:auto;padding:0 20px;position:relative;z-index:2}
+a{text-decoration:none}
+nav{position:fixed;inset:0 0 auto;z-index:50;backdrop-filter:blur(14px);background:rgba(4,18,46,.74);border-bottom:1px solid rgba(255,255,255,.14)}
+nav .wrap{display:flex;align-items:center;gap:18px;padding-top:10px;padding-bottom:10px}
+.logo{display:flex;align-items:center;gap:10px;color:#fff;font-weight:900;font-size:1.3rem}
+.logo .mark{width:42px;height:42px;border-radius:13px;display:grid;place-items:center;background:linear-gradient(135deg,var(--gold),var(--gold2));font-size:1.45rem;box-shadow:0 8px 22px rgba(245,176,30,.45)}
+nav .links{display:flex;gap:18px;margin-inline-start:auto;align-items:center}
+nav .links a{color:#dbeafe;font-weight:700;font-size:.98rem}nav .links a:hover{color:var(--gold)}
+.nav-cta{background:linear-gradient(135deg,var(--green),var(--green2));color:#fff!important;padding:7px 18px;border-radius:999px;font-weight:900;box-shadow:0 8px 20px rgba(22,199,106,.4)}
+@media(max-width:760px){nav .links a:not(.nav-cta){display:none}}
+.hero{position:relative;color:#fff;padding:150px 0 90px;background:radial-gradient(900px 500px at 85% -10%,rgba(245,176,30,.42),transparent 60%),radial-gradient(800px 520px at 5% 110%,rgba(22,199,106,.4),transparent 60%),radial-gradient(600px 400px at 55% 40%,rgba(56,189,248,.3),transparent 65%),linear-gradient(150deg,var(--navy),var(--navy2) 55%,#063b2e);overflow:hidden}
+.hero::after{content:"";position:absolute;inset:auto 0 -1px;height:90px;background:linear-gradient(to top,var(--bg),transparent)}
+.orb{position:absolute;border-radius:50%;filter:blur(2px);opacity:.7;animation:float 9s ease-in-out infinite}
+@keyframes float{0%,100%{transform:translateY(0) rotate(0)}50%{transform:translateY(-26px) rotate(8deg)}}
+.crane{position:absolute;font-size:2.8rem;animation:float 7s ease-in-out infinite;filter:drop-shadow(0 14px 18px rgba(0,0,0,.35))}
+.star{position:absolute;color:var(--gold);animation:twinkle 2.6s ease-in-out infinite}
+@keyframes twinkle{0%,100%{opacity:.25;transform:scale(.8)}50%{opacity:1;transform:scale(1.25)}}
+.hero-grid{display:grid;grid-template-columns:1.12fr .88fr;gap:44px;align-items:center}
+@media(max-width:900px){.hero-grid{grid-template-columns:1fr}.hero{padding-top:118px}}
+.badge{display:inline-flex;gap:8px;align-items:center;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.35);padding:5px 16px;border-radius:999px;font-weight:800}
+.badge i{width:9px;height:9px;border-radius:50%;background:#2ee6a8;box-shadow:0 0 0 0 rgba(46,230,168,.7);animation:pulse 1.8s infinite}
+@keyframes pulse{70%{box-shadow:0 0 0 10px transparent}100%{box-shadow:0 0 0 0 transparent}}
+h1{font-size:clamp(2.7rem,7.5vw,5.1rem);line-height:1.25;margin:16px 0 4px;font-weight:900}
+h1 .grad{background:linear-gradient(90deg,var(--gold),#ffd76a,var(--green),var(--sky));background-size:220% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shine 5s linear infinite}
+@keyframes shine{to{background-position:220% 0}}
+.tagline{font-size:clamp(1.2rem,3vw,1.65rem);font-weight:800;color:#e0f2fe;margin:0 0 10px}
+.lead{font-size:1.12rem;color:#c7dcf5;max-width:660px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin:26px 0 6px}
+.kpi{border-radius:20px;padding:18px;color:#fff;box-shadow:0 18px 36px rgba(0,0,0,.3);transition:.3s}
+.kpi:hover{transform:translateY(-6px) scale(1.02)}
+.kpi b{font-size:1.4rem;display:block;line-height:1.4}.kpi span{color:rgba(255,255,255,.88);font-size:.94rem;font-weight:700}
+.kpi.g{background:linear-gradient(140deg,#16c76a,#047857)}
+.kpi.b{background:linear-gradient(140deg,#0ea5e9,#1d4ed8)}
+.kpi.o{background:linear-gradient(140deg,#f5b01e,#ea580c)}
+.actions{display:flex;flex-wrap:wrap;gap:14px;margin:28px 0 14px}
+.btn{display:inline-flex;align-items:center;gap:10px;font-weight:900;border-radius:18px;padding:15px 26px;font-size:1.08rem;transition:.25s;border:0;cursor:pointer}
+.btn:hover{transform:translateY(-3px) scale(1.02)}
+.btn-gold{background:linear-gradient(135deg,var(--gold),var(--gold2));color:var(--navy);box-shadow:0 16px 34px rgba(255,150,20,.45)}
+.btn-green{background:linear-gradient(135deg,var(--green),var(--green2));color:#fff;box-shadow:0 16px 34px rgba(22,199,106,.4)}
+.btn-ghost{background:rgba(255,255,255,.1);color:#fff;border:2px solid rgba(255,255,255,.45)}
+.hero-note{color:#a9c4e8;font-size:.96rem}
+.stage{position:relative;perspective:1200px}
+.screen{position:relative;background:#0b1226;border-radius:26px;padding:12px;box-shadow:0 40px 80px rgba(0,0,0,.55),0 0 0 2px rgba(255,255,255,.15),0 0 90px rgba(245,176,30,.3);transform:rotateY(-7deg) rotateX(2deg);animation:tilt 8s ease-in-out infinite}
+@keyframes tilt{0%,100%{transform:rotateY(-7deg) rotateX(2deg) translateY(0)}50%{transform:rotateY(-3deg) rotateX(1deg) translateY(-14px)}}
+.screen img{width:100%;display:block;border-radius:17px}
+.chip{position:absolute;z-index:3;background:#fff;color:var(--ink);font-weight:900;border-radius:999px;padding:8px 16px;box-shadow:0 16px 34px rgba(0,0,0,.3);animation:float 6s ease-in-out infinite;font-size:.98rem}
+.chip.c1{top:-16px;inset-inline-start:4%}.chip.c2{bottom:14%;inset-inline-end:-10px;animation-delay:1.2s}.chip.c3{bottom:-18px;inset-inline-start:8%;animation-delay:2s;background:linear-gradient(135deg,var(--gold),var(--gold2));color:var(--navy)}
+.marquee{background:linear-gradient(90deg,var(--green2),#0a2a5e,var(--gold2));color:#fff;overflow:hidden;padding:12px 0;font-weight:900;font-size:1.05rem}
+.marquee .track{display:flex;gap:44px;white-space:nowrap;width:max-content;animation:scroll 26s linear infinite}
+@keyframes scroll{to{transform:translateX(50%)}}
+section{padding:78px 0;position:relative}
+.kicker{display:inline-block;color:#047857;font-weight:900;background:#d9fbe8;border:1px solid #a7f0c9;padding:3px 16px;border-radius:999px}
+h2{font-size:clamp(2rem,4.6vw,3rem);line-height:1.35;margin:14px 0 10px;font-weight:900}
+h2 .hl{background:linear-gradient(transparent 62%,#ffe29a 62%)}
+.sub{color:var(--muted);font-size:1.1rem;max-width:800px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(245px,1fr));gap:20px;margin-top:34px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:26px;box-shadow:0 12px 34px rgba(7,26,58,.07);transition:.3s;position:relative;overflow:hidden}
+.card::before{content:"";position:absolute;inset:0 0 auto;height:6px;background:linear-gradient(90deg,var(--green),var(--gold),var(--sky));opacity:0;transition:.3s}
+.card:hover{transform:translateY(-8px);box-shadow:0 26px 50px rgba(7,26,58,.15)}.card:hover::before{opacity:1}
+.card h3{margin:12px 0 6px;font-size:1.28rem;font-weight:900}.card p{margin:0;color:var(--muted)}
+.icon{width:62px;height:62px;border-radius:19px;display:grid;place-items:center;font-size:1.9rem;color:#fff;box-shadow:0 12px 24px rgba(7,26,58,.22)}
+.i1{background:linear-gradient(135deg,#16c76a,#059669)}.i2{background:linear-gradient(135deg,#f5b01e,#ff7a18)}.i3{background:linear-gradient(135deg,#0ea5e9,#1d4ed8)}.i4{background:linear-gradient(135deg,#0a2a5e,#38bdf8)}.i5{background:linear-gradient(135deg,#f43f5e,#f5b01e)}.i6{background:linear-gradient(135deg,#7c5cff,#0ea5e9)}
+.num{width:46px;height:46px;border-radius:50%;display:grid;place-items:center;color:#fff;font-weight:900;font-size:1.3rem;background:linear-gradient(135deg,var(--green),var(--green2));box-shadow:0 10px 22px rgba(22,199,106,.4)}
+.dark{background:radial-gradient(800px 420px at 90% 0,rgba(245,176,30,.32),transparent 60%),radial-gradient(700px 420px at 0 100%,rgba(22,199,106,.3),transparent 60%),linear-gradient(150deg,var(--navy),#0b2a5e 60%,#063b2e);color:#fff}
+.dark .sub{color:#bcd6f5}.dark .kicker{background:rgba(255,255,255,.12);color:var(--gold);border-color:rgba(255,255,255,.3)}
+.dark-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin-top:34px}
+.dlab{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);border-radius:20px;padding:20px;transition:.3s;backdrop-filter:blur(6px)}
+.dlab:hover{background:rgba(255,255,255,.16);transform:translateY(-6px) rotate(-.6deg)}
+.dlab .icon{width:52px;height:52px;font-size:1.55rem;border-radius:16px}
+.dlab h3{margin:10px 0 4px;font-size:1.12rem}.dlab p{margin:0;color:#bcd6f5;font-size:.96rem}
+.shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:26px;margin-top:34px}
+figure{margin:0;background:#fff;border:1px solid var(--line);border-radius:26px;padding:14px;box-shadow:0 20px 46px rgba(7,26,58,.12);transition:.35s;cursor:zoom-in}
+figure:hover{transform:translateY(-8px) rotate(-.5deg)}
+figure img{width:100%;display:block;border-radius:17px}
+figcaption{padding:12px 8px 4px;color:var(--muted);font-weight:700}
+.dl-main{border-radius:30px;padding:38px;color:#fff;position:relative;overflow:hidden;box-shadow:0 30px 60px rgba(7,26,58,.28);background:radial-gradient(600px 340px at 90% -10%,rgba(245,176,30,.5),transparent 60%),radial-gradient(500px 300px at 0 110%,rgba(22,199,106,.45),transparent 60%),linear-gradient(140deg,var(--navy2),#063b2e);margin-top:34px;text-align:center}
+.dl-main .big{font-size:3.6rem;line-height:1.1}.dl-main h3{font-size:clamp(1.6rem,4vw,2.3rem);margin:12px 0 6px;font-weight:900}
+.dl-main p{color:#d9ecff;max-width:720px;margin:8px auto}
+.dl-main .btn{font-size:1.25rem;padding:18px 38px;margin-top:18px}
+.dl-main small{display:block;margin-top:14px;color:#bcd6f5}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:20px;margin-top:28px}
+.note{background:#fff7ed;border:1px solid #fed7aa;border-radius:18px;padding:16px 22px;margin-top:24px;font-weight:700}
+details{background:#fff;border:1px solid var(--line);border-radius:18px;padding:18px 24px;margin:14px 0;box-shadow:0 8px 24px rgba(7,26,58,.05)}
+summary{cursor:pointer;font-weight:900;font-size:1.12rem;list-style:none}summary::-webkit-details-marker{display:none}
+summary::after{content:"＋";float:left;color:var(--green2);font-weight:900}details[open] summary::after{content:"－"}
+details p{color:var(--muted);margin:8px 0 0}
+.dedication{position:relative;text-align:center;border-radius:32px;padding:52px 28px;color:#fff;overflow:hidden;background:radial-gradient(700px 360px at 50% -20%,rgba(245,176,30,.5),transparent 65%),linear-gradient(150deg,#123064,#063b2e)}
+.dedication .moon{font-size:3rem}.dedication p{font-size:1.28rem;max-width:880px;margin:12px auto}
+.dedication .dev{font-weight:900;color:var(--gold);font-size:1.2rem}
+.dedication a.tel{color:#fff;font-weight:900}
+footer{background:var(--navy);color:#bcd6f5;padding:36px 0;text-align:center}
+footer a{color:#7dd3fc;font-weight:800}
+.reveal{opacity:0;transform:translateY(34px);transition:opacity .7s ease,transform .7s ease}
+.reveal.in{opacity:1;transform:none}
+#lightbox{position:fixed;inset:0;background:rgba(3,8,24,.92);display:none;place-items:center;z-index:100;padding:22px;cursor:zoom-out}
+#lightbox.open{display:grid}#lightbox img{max-width:96vw;max-height:92vh;border-radius:18px;box-shadow:0 30px 80px rgba(0,0,0,.6)}
+@media(max-width:640px){section{padding:56px 0}.btn{width:100%;justify-content:center}.chip{font-size:.88rem;padding:6px 12px}.dl-main{padding:30px 20px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.reveal{opacity:1;transform:none}}
 </style>
 </head>
 <body>
-<header class="hero"><div class="wrap">
-<span class="badge">مجاني بالكامل • صدقة جارية • ويندوز دون إنترنت</span>
-<h1>🏗️ برنامج إدارة ومحاسبة شركات المقاولات</h1>
-<p class="lead">برنامج ويندوز كامل لجهاز واحد، بيدير فلوس شركة المقاولات كلها <strong>بلغة بسيطة يقدر يشتغل عليها أي حد — مش لازم يكون محاسب</strong>. الشاشة الأولى بتقولك على طول: معايا كام؟ ليا كام؟ عليا كام؟</p>
+<nav><div class="wrap">
+<a class="logo" href="#top"><span class="mark">🏗️</span> برنامج المقاولات</a>
+<div class="links">
+<a href="#features">المميزات</a><a href="#inside">جوه البرنامج</a><a href="#shots">لقطات</a><a href="#install">التنصيب</a><a href="#faq">أسئلة</a>
+<a class="nav-cta" href="https://github.com/hamedalshnawy-bot/Construction-company-erp/releases/download/v26.0.1/construction-erp-setup-v26.0.1.exe">⬇ نزّل التسطيب مجانًا</a>
+</div></div></nav>
+
+<header class="hero" id="top">
+<span class="orb" style="width:130px;height:130px;background:rgba(245,176,30,.5);top:16%;inset-inline-start:4%"></span>
+<span class="orb" style="width:80px;height:80px;background:rgba(22,199,106,.55);bottom:18%;inset-inline-start:44%;animation-delay:2s"></span>
+<span class="crane" style="top:15%;inset-inline-end:5%">🏗️</span>
+<span class="crane" style="bottom:24%;inset-inline-start:3%;font-size:2rem;animation-delay:1.6s">🧱</span>
+<span class="star" style="top:22%;inset-inline-start:38%;font-size:1.6rem">✦</span>
+<span class="star" style="top:64%;inset-inline-end:42%;animation-delay:1s">✦</span>
+<span class="star" style="top:38%;inset-inline-end:3%;animation-delay:.5s;font-size:1.3rem">✦</span>
+<div class="wrap"><div class="hero-grid">
+<div>
+<span class="badge"><i></i> مجاني بالكامل • صدقة جارية • ويندوز دون إنترنت • إصدار v26.0.1</span>
+<h1>شركة المقاولات<br><span class="grad">كلها في جيبك</span></h1>
+<p class="tagline">برنامج إدارة ومحاسبة شركات المقاولات 🏢</p>
+<p class="lead">برنامج ويندوز كامل لجهاز واحد، بيدير فلوس شركة المقاولات كلها <strong>بلغة بسيطة يقدر يشتغل عليها أي حد — مش لازم يكون محاسب</strong>. الشاشة الأولى بتقولك على طول:</p>
 <div class="kpis">
-<div class="kpi"><b>💰 معايا كام؟</b><span>الخزينة والبنوك والمحافظ والشيكات</span></div>
-<div class="kpi"><b>📥 ليا كام؟</b><span>مستحقات العملاء والمستخلصات والاحتجاز</span></div>
-<div class="kpi"><b>📤 عليا كام؟</b><span>الموردون والمقاولون والالتزامات القريبة</span></div>
+<div class="kpi g"><b>💰 معايا كام؟</b><span>الخزينة والبنوك والمحافظ والشيكات</span></div>
+<div class="kpi b"><b>📥 ليا كام؟</b><span>مستحقات العملاء والمستخلصات والاحتجاز</span></div>
+<div class="kpi o"><b>📤 عليا كام؟</b><span>الموردون والمقاولون والالتزامات القريبة</span></div>
 </div>
 <div class="actions">
-<a class="btn" href="https://github.com/hamedalshnawy-bot/Construction-company-erp/archive/refs/heads/main.zip">⬇️ تنزيل السورس كاملًا</a>
-<a class="btn alt" href="https://github.com/hamedalshnawy-bot/Construction-company-erp">صفحة الريبو على GitHub</a>
-<a class="btn alt" href="#install">طريقة التنصيب</a>
+<a class="btn btn-gold" href="https://github.com/hamedalshnawy-bot/Construction-company-erp/releases/download/v26.0.1/construction-erp-setup-v26.0.1.exe">⬇ نزّل برنامج التسطيب — Setup v26.0.1</a>
+<a class="btn btn-ghost" href="#install">طريقة التنصيب ↓</a>
 </div>
-</div></header>
+<p class="hero-note">ملف تسطيب واحد جاهز على طول: دوس، نزّل، سطّب، اشتغل. من غير حساب ولا اشتراك ولا إنترنت.</p>
+</div>
+<div class="stage">
+<div class="screen"><img src="docs/screenshots/home.svg" alt="الشاشة الرئيسية لبرنامج المقاولات: معايا كام وليا كام وعليا كام وكروت المشاريع"></div>
+<span class="chip c1">💰 معايا كام؟</span>
+<span class="chip c2">🧾 مستخلصات واحتجاز</span>
+<span class="chip c3">📊 كل الأرقام مترابطة</span>
+</div>
+</div></div>
+</header>
+
+<div class="marquee" aria-hidden="true"><div class="track" id="track">
+<span>🏢 مشاريع ومستخلصات</span><span>📐 مقايسات واحتجاز</span><span>🏦 خزينة وبنوك ومحافظ</span><span>👥 ناس مكوّدة</span><span>📊 كل الحركات في شاشة واحدة</span><span>🧑‍💼 لوحة مدير</span><span>🔔 تنبيهات استحقاق</span><span>🗄️ أرشفة ومقارنة مشاريع</span><span>🖨️ طباعة سندات</span><span>📗 Excel رايح جاي</span><span>🔐 أمان ونسخ احتياطي</span><span>🧮 وضع محاسب</span>
+</div></div>
 
 <main>
-<section><div class="wrap">
-<div class="kicker">إيه ده بالظبط؟</div>
-<h2>شركة المقاولات كلها، وكل رقم مسمّع في اللي جنبه</h2>
-<p class="muted">دوسة على أي مشروع تطلع ملخصه «دافع كام وعليه كام» وجنبه زر «كشف حساب» بالوارد والمنصرف والصافي بالتاريخ ورقم الإذن والمسؤول عن الصرف. والحاجات المحاسبية مستخبية في «وضع المحاسب» لوحده، والقيود بتتولد تلقائيًا في الخلفية.</p>
+<section id="features"><div class="wrap">
+<span class="kicker reveal">إيه ده بالظبط؟</span>
+<h2 class="reveal">شركة المقاولات كلها، <span class="hl">وكل رقم مسمّع في اللي جنبه</span></h2>
+<p class="sub reveal">دوسة على أي مشروع تطلع ملخصه «دافع كام وعليه كام» وجنبه زر «كشف حساب» بالوارد والمنصرف والصافي بالتاريخ ورقم الإذن والمسؤول عن الصرف. والحاجات المحاسبية مستخبية في «وضع المحاسب» لوحده، والقيود بتتولد تلقائيًا في الخلفية.</p>
 <div class="grid">
-<article class="card"><div class="num">١</div><h3>سهل لغير المحاسب</h3><p>زرارين كبار «استلمت فلوس» و«دفعت فلوس»، وتنقّل ظاهر دايمًا: رجوع ورئيسية وكل الأقسام بضغطة واحدة.</p></article>
-<article class="card"><div class="num">٢</div><h3>أرقام مترابطة</h3><p>العهد والمصروف والداخل والخارج والخزينة والمشروع وكشف الحساب والكروت، كلها من مصدر واحد.</p></article>
-<article class="card"><div class="num">٣</div><h3>محاسبة كاملة ورا الكواليس</h3><p>قيود تلقائية متوازنة وميزان مراجعة ودليل حسابات وإقفال فترة وسجل تدقيق في وضع المحاسب.</p></article>
+<article class="card reveal"><div class="num">١</div><h3>سهل لغير المحاسب 😊</h3><p>زرارين كبار «استلمت فلوس» و«دفعت فلوس»، وتنقّل ظاهر دايمًا: رجوع ورئيسية وكل الأقسام بضغطة واحدة، من غير قوائم مستخبية.</p></article>
+<article class="card reveal"><div class="num">٢</div><h3>أرقام مترابطة 🔗</h3><p>العهد والمصروف والداخل والخارج والخزينة والمشروع وكشف الحساب والكروت، كلها من مصدر واحد ومسمعة في بعضها.</p></article>
+<article class="card reveal"><div class="num">٣</div><h3>محاسبة كاملة ورا الكواليس 🧮</h3><p>قيود تلقائية متوازنة وميزان مراجعة ودليل حسابات قابل للتحرير وقيود يدوية وقائمة دخل ومركز مالي وإقفال فترة وسجل تدقيق — كلها في وضع المحاسب.</p></article>
 </div>
 </div></section>
 
-<section style="background:#fff"><div class="wrap">
-<div class="kicker">جوه البرنامج</div>
-<h2>كل حاجة شركة مقاولات محتاجاها</h2>
-<div class="grid">
-<article class="card"><div class="icon">🏢</div><h3>مشاريع ومستخلصات</h3><p>كروت مشاريع وشريط تقدم وقيمة عقد وربح متوقع، ومقايسات بنود ومستخلصات وأوامر تغيير واحتجاز واسترداد.</p></article>
-<article class="card"><div class="icon">🏦</div><h3>خزينة وبنوك ومحافظ</h3><p>كاش وبنوك وشيكات وInstaPay وفودافون كاش وأورانج واتصالات وWE Pay، وكشوف حساب بفترة من تاريخ إلى تاريخ.</p></article>
-<article class="card"><div class="icon">👥</div><h3>ناس مكوّدة</h3><p>عملاء وموردون ومقاولون وموظفون ومهندسون وعمال، كل واحد بكود وكشف حساب وسلف وعهد مربوطة بيه.</p></article>
-<article class="card"><div class="icon">🧾</div><h3>سندات مقسمة</h3><p>قبض وصرف على أكتر من جهة وأكتر من طريقة دفع، بمكان فلوس وطريقة دفع مفلترة على حسب المشروع والجهة.</p></article>
-<article class="card"><div class="icon">📦</div><h3>مخازن ومشتريات</h3><p>مخازن موقع وطلبات شراء وعروض أسعار وأوامر توريد وإذن استلام يرحّل المخزن ومستحق المورد.</p></article>
-<article class="card"><div class="icon">📊</div><h3>كل الحركات وتقارير</h3><p>شاشة واحدة لكل الحركات تعديل وحذف من مكان واحد، وتصدير واستيراد Excel راجع، ولوحة مدير وتنبيهات استحقاق موحدة ومقارنة مشاريع.</p></article>
-<article class="card"><div class="icon">🔔</div><h3>تنبيهات ومواعيد</h3><p>متأخرات وأعمار ديون واستحقاقات شيكات وخطابات ضمان وقرب تسليم المشاريع.</p></article>
-<article class="card"><div class="icon">🔐</div><h3>أمان ونسخ احتياطي</h3><p>باسورد فتح وباسورد مسح منفصل، ومستخدمون بصلاحيات، ونسخ احتياطي مجدول ومشفر بباسورد.</p></article>
+<section class="dark" id="inside"><div class="wrap">
+<span class="kicker reveal">جوه البرنامج 🏗️</span>
+<h2 class="reveal">كل حاجة شركة مقاولات محتاجاها</h2>
+<p class="sub reveal">من أول المقايسة لحد تقفيل المشروع، ومن الخزينة لحد كشف حساب أي شخص مكوّد.</p>
+<div class="dark-grid">
+<div class="dlab reveal"><div class="icon i2">🏢</div><h3>مشاريع ومستخلصات</h3><p>كروت مشاريع وشريط تقدم وقيمة عقد وربح متوقع، ومقايسات بنود ومستخلصات وأوامر تغيير واحتجاز واسترداد.</p></div>
+<div class="dlab reveal"><div class="icon i3">🏦</div><h3>خزينة وبنوك ومحافظ</h3><p>كاش وبنوك وشيكات وInstaPay وفودافون كاش وأورانج واتصالات وWE Pay، وكشوف حساب بفترة من تاريخ إلى تاريخ.</p></div>
+<div class="dlab reveal"><div class="icon i1">👥</div><h3>ناس مكوّدة</h3><p>عملاء وموردون ومقاولون وموظفون ومهندسون وعمال، كل واحد بكود وكشف حساب وسلف وعهد مربوطة بيه.</p></div>
+<div class="dlab reveal"><div class="icon i5">🧾</div><h3>سندات مقسمة وطباعة رسمية</h3><p>قبض وصرف على أكتر من جهة وأكتر من طريقة دفع، وطباعة سندات رسمية جاهزة للتوقيع.</p></div>
+<div class="dlab reveal"><div class="icon i4">📊</div><h3>كل الحركات في شاشة واحدة</h3><p>صاحب الشركة والمصروفات والسلف واليومية والضمان والاحتجاز وكل الأنواع بفلاتر، وتعديل وحذف آمن من مكان واحد.</p></div>
+<div class="dlab reveal"><div class="icon i6">🧑‍💼</div><h3>لوحة مدير وتنبيهات</h3><p>لوحة مدير، وتنبيهات استحقاق موحدة، ومتأخرات وأعمار ديون وشيكات وخطابات ضمان وقرب تسليم المشاريع.</p></div>
+<div class="dlab reveal"><div class="icon i2">🗄️</div><h3>أرشفة ومقارنة مشاريع</h3><p>أرشف المشاريع اللي خلصت وقارن المشاريع ببعضها، مع مرفقات صور للمستندات.</p></div>
+<div class="dlab reveal"><div class="icon i1">📗</div><h3>Excel رايح جاي</h3><p>تصدير Excel لكل كشوف وتبويبات المحاسب، واستيراد Excel راجع يدخّل بياناتك القديمة.</p></div>
+<div class="dlab reveal"><div class="icon i3">📦</div><h3>مخازن ومشتريات</h3><p>مخازن موقع وطلبات شراء وعروض أسعار وأوامر توريد وإذن استلام يرحّل المخزن ومستحق المورد.</p></div>
+<div class="dlab reveal"><div class="icon i5">🔐</div><h3>أمان ونسخ احتياطي</h3><p>باسورد فتح وباسورد مسح منفصل، وصلاحيات أدق وسجل «من عدّل»، ونسخ احتياطي يومي ومشفر بباسورد.</p></div>
 </div>
 </div></section>
 
-<section><div class="wrap">
-<div class="kicker">لقطات من البرنامج</div>
-<h2>كده بيبقى شكله وهو شغال</h2>
-<p class="muted">اللقطات حقيقية من البرنامج، والأرقام والأسماء اللي فيها بيانات تجريبية للعرض.</p>
+<section id="shots"><div class="wrap">
+<span class="kicker reveal">لقطات حقيقية 📸</span>
+<h2 class="reveal">كده بيبقى شكله <span class="hl">وهو شغال</span></h2>
+<p class="sub reveal">اللقطات حقيقية من البرنامج، والأرقام والأسماء اللي فيها بيانات تجريبية للعرض. دوس على أي لقطة عشان تكبرها.</p>
 <div class="shots">
-<figure><img src="docs/screenshots/home.svg" alt="الشاشة الرئيسية لبرنامج المقاولات"><figcaption>الشاشة الرئيسية: معايا كام / ليا كام / عليا كام وكروت المشاريع.</figcaption></figure>
-<figure><img src="docs/screenshots/project-boq.svg" alt="مقايسة مشروع وأوامر تغيير واحتجاز"><figcaption>مقايسة المشروع وأوامر التغيير والاحتجاز.</figcaption></figure>
-<figure><img src="docs/screenshots/employees.svg" alt="الموظفون والمهندسون والسلف والعهد"><figcaption>الموظفون والمهندسون: سلف وعهد مربوطة بالشخص المكوّد.</figcaption></figure>
-<figure><img src="docs/screenshots/accountant-mode.svg" alt="وضع المحاسب وميزان المراجعة"><figcaption>وضع المحاسب: قيود المستخلصات والاحتجاز وميزان المراجعة.</figcaption></figure>
+<figure class="reveal"><img src="docs/screenshots/home.svg" alt="الشاشة الرئيسية لبرنامج المقاولات"><figcaption>الشاشة الرئيسية: معايا كام / ليا كام / عليا كام وكروت المشاريع.</figcaption></figure>
+<figure class="reveal"><img src="docs/screenshots/project-boq.svg" alt="مقايسة مشروع وأوامر تغيير واحتجاز"><figcaption>مقايسة المشروع وأوامر التغيير والاحتجاز.</figcaption></figure>
+<figure class="reveal"><img src="docs/screenshots/employees.svg" alt="الموظفون والمهندسون والسلف والعهد"><figcaption>الموظفون والمهندسون: سلف وعهد مربوطة بالشخص المكوّد.</figcaption></figure>
+<figure class="reveal"><img src="docs/screenshots/accountant-mode.svg" alt="وضع المحاسب وميزان المراجعة"><figcaption>وضع المحاسب: قيود المستخلصات والاحتجاز وميزان المراجعة.</figcaption></figure>
 </div>
 </div></section>
 
-<section id="install" style="background:#fff"><div class="wrap">
-<div class="kicker">إزاي تبدأ</div>
-<h2>طريقة التنصيب خطوة بخطوة</h2>
-<div class="steps">
-<article class="card"><div class="icon">💿</div><h3>الطريق الأول: Setup جاهز</h3><p>لو فيه ملف Setup في صفحة Releases إن نُشرت، نزّله ودوس عليه وسطّبه عادي. البرنامج منفصل بذاته، مش متصفح، ومش محتاج إنترنت ولا صلاحيات مدير.</p></article>
-<article class="card"><div class="icon">🛠️</div><h3>الطريق التاني: ابنِ الـ Setup بنفسك</h3><ol>
-<li>نزّل السورس من زر التنزيل فوق وفك ضغطه في فولدر جديد.</li>
-<li>دوس دبل كليك على <bdi>BUILD-EXE.bat</bdi>.</li>
-<li>استنى لحد ما تظهر كلمة <bdi>DONE</bdi>، هيفتح فولدر <bdi>release</bdi> لوحده.</li>
-<li>سطّب ملف الـ Setup اللي جواه عادي.</li></ol>
-<p class="muted">أول بناء بس محتاج إنترنت لتنزيل حزم البناء، والبرنامج نفسه أوفلاين بعد كده.</p></article>
-<article class="card"><div class="icon">🔑</div><h3>أول تشغيل</h3><p>البرنامج بيفتح ببيانات تجريبية للتجربة وبيطلب تعيين باسورد فتح وباسورد مسح مختلف عنه. عشان تبدأ بشركتك: الإعدادات ثم مسح كل البيانات واكتب باسورد المسح.</p></article>
+<section id="download" style="background:#fff"><div class="wrap">
+<span class="kicker reveal">نزّل على طول ⬇</span>
+<h2 class="reveal">تسطيب مباشر <span class="hl">بضغطة واحدة</span></h2>
+<p class="sub reveal">البرنامج مجاني بالكامل لويندوز، من غير حساب ولا اشتراك. الزر اللي تحت بينزّل ملف التسطيب نفسه على طول.</p>
+<div class="dl-main reveal">
+<div class="big">🖥️</div>
+<h3>برنامج إدارة ومحاسبة شركات المقاولات — إصدار v26.0.1</h3>
+<p>ملف Setup واحد جاهز للتسطيب على ويندوز. البرنامج منفصل بذاته، مش متصفح، وبيشتغل على جهاز واحد دون إنترنت، ومش محتاج صلاحيات مدير.</p>
+<a class="btn btn-gold" href="https://github.com/hamedalshnawy-bot/Construction-company-erp/releases/download/v26.0.1/construction-erp-setup-v26.0.1.exe">⬇ نزّل Setup v26.0.1 — تسطيب على طول</a>
+<small>التسطيب فوق نسخة قديمة بيحافظ على بياناتك، ورقم الإصدار المتسطب عندك بيظهر في الإعدادات.</small>
 </div>
-<p class="note">💡 التحديث فوق النسخة القديمة بيحافظ على بياناتك، ورقم الإصدار المتسطب عندك بيظهر في الإعدادات. وخد نسخة احتياطية قبل أي تحديث أو استيراد.</p>
-<div class="actions"><a class="btn green" href="https://github.com/hamedalshnawy-bot/Construction-company-erp/archive/refs/heads/main.zip">⬇️ تنزيل سورس البرنامج</a><a class="btn" href="https://github.com/hamedalshnawy-bot/Construction-company-erp/releases">صفحة الإصدارات Releases</a></div>
+
+<div class="steps" id="install">
+<article class="card reveal"><div class="num">١</div><h3>نزّل ملف التسطيب ⬇</h3><p>دوس أي زر تنزيل في الصفحة، هينزل ملف <bdi>construction-erp-setup-v26.0.1.exe</bdi> على طول — ده ملف التسطيب نفسه، جاهز.</p></article>
+<article class="card reveal"><div class="num">٢</div><h3>سطّب عادي 💿</h3><p>دوس على الملف وسطّبه زي أي برنامج ويندوز. لو ظهر تحذير Windows SmartScreen لأن المثبّت غير موقّع بشهادة تجارية، تأكد أولًا إن الملف وصلك من مصدر تثق به، ثم «معلومات إضافية / More info» ثم «تشغيل على أي حال / Run anyway».</p></article>
+<article class="card reveal"><div class="num">٣</div><h3>أول تشغيل 🔑</h3><p>البرنامج بيفتح ببيانات تجريبية للتجربة وبيطلب تعيين باسورد فتح وباسورد مسح مختلف عنه — احفظهم كويس. عشان تبدأ بشركتك: الإعدادات ثم مسح كل البيانات واكتب باسورد المسح.</p></article>
+</div>
+<p class="note reveal">💡 خد نسخة احتياطية من الإعدادات قبل أي تحديث أو استيراد Excel، وخليها في مكان آمن بره الجهاز.</p>
+<div class="actions" style="justify-content:center">
+<a class="btn btn-green" href="https://github.com/hamedalshnawy-bot/Construction-company-erp/releases/download/v26.0.1/construction-erp-setup-v26.0.1.exe">⬇ نزّل Setup v26.0.1 مجانًا</a>
+</div>
 </div></section>
 
-<section><div class="wrap">
-<div class="kicker">أسئلة</div><h2>اللي بيتسأل أكتر</h2>
-<details><summary>محتاج إنترنت؟</summary><p>لا. البرنامج بيشتغل على جهاز واحد من غير إنترنت، والبيانات محلية على جهازك. الإنترنت بيتلزم بس أول مرة لبناء الـ Setup من السورس.</p></details>
-<details><summary>لازم أكون محاسب؟</summary><p>لا، دي أهم نقطة فيه. الوضع العادي بلغة بسيطة، والحاجات المحاسبية في وضع المحاسب لوحده.</p></details>
-<details><summary>بياناتي فين؟</summary><p>في قاعدة SQLite محلية داخل مجلد بيانات المستخدم على ويندوز، وتقدر تاخد نسخة احتياطية من الإعدادات في أي وقت.</p></details>
-<details><summary>بفلوس؟</summary><p>لا. البرنامج مجاني بالكامل صدقة جارية، والاستخدام مجاني مع ذكر اسم المطوّر، وممنوع بيعه أو نسبته لغيره.</p></details>
+<section id="faq"><div class="wrap">
+<span class="kicker reveal">أسئلة ❓</span>
+<h2 class="reveal">اللي بيتسأل أكتر</h2>
+<details class="reveal"><summary>محتاج إنترنت؟</summary><p>لا. البرنامج بيشتغل على جهاز واحد من غير إنترنت، والبيانات محلية على جهازك.</p></details>
+<details class="reveal"><summary>لازم أكون محاسب؟</summary><p>لا، دي أهم نقطة فيه. الوضع العادي بلغة بسيطة «استلمت فلوس / دفعت فلوس»، والحاجات المحاسبية في وضع المحاسب لوحده.</p></details>
+<details class="reveal"><summary>بياناتي فين؟</summary><p>في قاعدة SQLite محلية داخل مجلد بيانات المستخدم على ويندوز، وتقدر تاخد نسخة احتياطية من الإعدادات في أي وقت، وفيه نسخ احتياطي يومي.</p></details>
+<details class="reveal"><summary>التحديث هيمسح بياناتي؟</summary><p>لا، التسطيب فوق النسخة القديمة بيحافظ على بياناتك. ومع ذلك خد نسخة احتياطية قبل أي تحديث، ده أأمن دايمًا.</p></details>
+<details class="reveal"><summary>بفلوس؟</summary><p>لا. البرنامج مجاني بالكامل صدقة جارية، والاستخدام مجاني مع ذكر اسم المطوّر، وممنوع بيعه أو نسبته لغيره.</p></details>
 </div></section>
 
-<section style="padding-top:0"><div class="wrap"><div class="dedication">
-<div class="kicker">الإهداء</div>
+<section style="padding-top:0"><div class="wrap"><div class="dedication reveal">
+<div class="moon">🌙</div>
 <p><strong>هذا البرنامج مجاني بالكامل صدقة جارية ورحمة على روح والدي أحمد المنزلاوي، أسكنه الله الفردوس الأعلى.</strong></p>
 <p>اللهم اجعل كل خيرٍ ونفعٍ في هذا العمل نورًا في قبره ورفعةً في درجاته ورحمةً تسكن روحه إلى يوم نلقاه 🤲</p>
-<p><strong>إعداد وتطوير: محاسب حامد الشناوي</strong> — 📞 <a href="tel:+201113210087">01113210087</a></p>
+<p class="dev">إعداد وتطوير: محاسب حامد الشناوي</p>
+<p>📞 للتواصل: <a class="tel" href="tel:+201113210087">01113210087</a></p>
+<p>الترخيص: الاستخدام مجاني مع ذكر اسم المطوّر، وممنوع البيع أو النسبة لغيره.</p>
+<div class="actions" style="justify-content:center">
+<a class="btn btn-gold" href="https://github.com/hamedalshnawy-bot/Construction-company-erp/releases/download/v26.0.1/construction-erp-setup-v26.0.1.exe">⬇ نزّل Setup v26.0.1 مجانًا</a>
+</div>
 </div></div></section>
 </main>
-<footer><div class="wrap">برنامج إدارة ومحاسبة شركات المقاولات — مجاني صدقة جارية • <a href="https://github.com/hamedalshnawy-bot/Construction-company-erp">الريبو على GitHub</a><br>إعداد محاسب حامد الشناوي</div></footer>
+
+<footer><div class="wrap">
+برنامج إدارة ومحاسبة شركات المقاولات — مجاني بالكامل صدقة جارية ورحمة على روح أحمد المنزلاوي 🤲<br>
+إعداد وتطوير: محاسب حامد الشناوي • 📞 <a href="tel:+201113210087">01113210087</a><br>
+<a href="https://github.com/hamedalshnawy-bot/Construction-company-erp">الريبو على GitHub</a> • <a href="https://github.com/hamedalshnawy-bot/Construction-company-erp/releases">الإصدارات Releases</a>
+</div></footer>
+
+<div id="lightbox" role="dialog" aria-label="لقطة مكبرة"><img alt=""></div>
+<script>
+const track=document.getElementById('track');track.innerHTML+=track.innerHTML;
+const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}}),{threshold:.12});
+document.querySelectorAll('.reveal').forEach(el=>io.observe(el));
+const lb=document.getElementById('lightbox'),lbi=lb.querySelector('img');
+document.querySelectorAll('figure img').forEach(img=>img.addEventListener('click',()=>{lbi.src=img.src;lbi.alt=img.alt;lb.classList.add('open')}));
+lb.addEventListener('click',()=>lb.classList.remove('open'));
+document.addEventListener('keydown',e=>{if(e.key==='Escape')lb.classList.remove('open')});
+</script>
 </body>
 </html>

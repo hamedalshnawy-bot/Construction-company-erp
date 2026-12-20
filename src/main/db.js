@@ -77,6 +77,14 @@ function init(userDataDir) {
     setSetting('taxRates', JSON.stringify({ vat: 14, schedule: 8, withholding: 1 }));
     setSetting('idleLockMinutes', '0');
     seedDemo();
+    setSetting('dataSchemaVersion', String(V26_SCHEMA_VERSION));
+  } else {
+    /* ترحيل v25 آمن: نسخة أمان قبل أي تحويل فعلي، ولو فشلت النسخة
+     * لا نلمس البيانات ونفتح بالقديم مع تحذير واضح في الإعدادات. */
+    try { migrateDbV26IfNeeded(); }
+    catch (e) {
+      try { setSetting('lastMigrationError', String(e && e.message || e)); } catch (e2) {}
+    }
   }
   currentUserId = (!getSetting('openPasswordHash') && !appUsers().length) ? 'admin' : null;
   /* نسخة مجدولة مستحقة؟ تتعمل عند فتح البرنامج (v13) */
@@ -128,6 +136,10 @@ function settingsState() {
     uiFont: Logic.normalizeUiFont(getSetting('uiFont')),
     uiLang: Logic.normalizeUiLang(getSetting('uiLang')),
     deliveryAlertDays: Logic.normalizeDeliveryAlertDays(getSetting('deliveryAlertDays')),
+    dataSchemaVersion: Number(getSetting('dataSchemaVersion') || 25),
+    autoBackupEncrypted: false,
+    autoBackupWarning: PLAIN_BACKUP_WARNING,
+    lastMigrationError: getSetting('lastMigrationError') || '',
     users: sanitizedUsers(),
     currentUser: publicCurrentUser()
   };
@@ -179,6 +191,844 @@ function periodError(date, what) {
     { settings: { closedThrough: getSetting('closedThrough') || '' } }, date, what);
 }
 
+/* ============================================================
+ * v26: أمان الأرقام والصلاحيات والمرفقات والترحيل الآمن
+ * - السلف الجديدة تحرك نقدية فعلًا (cashPosted) وتسوياتها مصفوفة
+ *   مستقلة؛ السلف القديمة legacy ولا تُخصم رجعيًا من الخزينة.
+ * - مدفوع المستخلص = baseline قديم ثابت + تخصيصات سندات، فلا
+ *   يختفي المدفوع القديم ولا يتكرر مع أول سند جديد.
+ * - الحالة الراجعة للمستخدم المقيد مفلترة في طبقة الحفظ نفسها،
+ *   والحسابات الداخلية تستخدم الحالة الخام حتى لا تفسد الأرقام.
+ * ============================================================ */
+const V26_SCHEMA_VERSION = 26;
+const PLAIN_BACKUP_WARNING =
+  'تحذير: النسخة الاحتياطية دي غير مشفرة وفيها كل بيانات الشركة — احفظها في مكان آمن أو اعمل نسخة مشفرة بباسورد من الإعدادات';
+const ATTACHMENT_ENTITY_TABLE = {
+  project: 'projects', billing: 'billings', transaction: 'transactions',
+  party: 'parties', check: 'checks', advance: 'advances',
+  guarantee: 'guarantees', goodsReceipt: 'goodsReceipts',
+  purchaseOrder: 'purchaseOrders'
+};
+const cloneJson = (v) => v == null ? v : JSON.parse(JSON.stringify(v));
+const piastresOf = (n) => Logic.toPiasters ? Logic.toPiasters(n)
+  : Math.round((Number(n) || 0) * 100);
+const money2 = (n) => Logic.money ? Logic.money(n)
+  : Math.round((Number(n) || 0) * 100) / 100;
+const moneyOf = money2;
+const byIdLocal = (arr, id) => (arr || []).find(x => x && x.id === id) || null;
+const isArchivedLocal = (x) => !!(x && x.archived === true);
+const partySectionOf = (kind) => ({ client: 'clients', supplier: 'suppliers',
+  contractor: 'contractors', employee: 'employees', worker: 'workers' })[kind] || 'clients';
+function userCanLocal(user, section, action) {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (typeof Logic.userCan === 'function') return Logic.userCan(user, section, action || 'view');
+  const p = Logic.normalizePermissions(user.permissions)[section];
+  return !!(p && p[action || 'view']);
+}
+function permissionErrorLocal(user, section, action) {
+  if (userCanLocal(user, section, action)) return null;
+  if (typeof Logic.permissionError === 'function')
+    return Logic.permissionError(user, section, action);
+  return 'صلاحيتك لا تسمح بـ«' + action + '» في قسم «' + section + '» — اطلب من المدير يفعّلها لك من الإعدادات';
+}
+function closedThroughValue() { return getSetting('closedThrough') || ''; }
+function dateIsClosed(date) {
+  const closed = closedThroughValue();
+  const d = String(date || '').slice(0, 10);
+  return !!(closed && Logic.isDateStr(d) && d <= closed);
+}
+function projectHasClosedActivity(state, projectId) {
+  if (!closedThroughValue() || !projectId) return false;
+  const inClosed = (d) => dateIsClosed(d);
+  return (state.transactions || []).some(t => !t.cancelled && inClosed(t.date) &&
+      (t.allocations || []).some(a => a && a.projectId === projectId)) ||
+    (state.billings || []).some(b => b.projectId === projectId && inClosed(b.date)) ||
+    (state.advances || []).some(a => a.projectId === projectId && inClosed(a.date)) ||
+    (state.checks || []).some(c => c.projectId === projectId && inClosed(c.issueDate)) ||
+    (state.labor || []).some(l => l.projectId === projectId && inClosed(l.date)) ||
+    (state.stockMoves || []).some(m => m.projectId === projectId && inClosed(m.date)) ||
+    (state.retentionReleases || []).some(r => r.projectId === projectId && inClosed(r.date));
+}
+function retroactiveProjectError(state, projectId, what) {
+  if (!projectHasClosedActivity(state, projectId)) return null;
+  return 'الفترة لحد ' + closedThroughValue() + ' مقفلة وفيها حركات على المشروع ده، فمش هينفع ' +
+    (what || 'تغيير رقم بأثر رجعي') + ' دلوقتي. المحاسب يفتح الفترة الأول لو التعديل لازم.';
+}
+function refError(state, table, id, label, opts) {
+  opts = opts || {};
+  if (!id) return opts.required ? 'اختار ' + label + ' الأول' : null;
+  const item = byIdLocal(state[table], id);
+  if (!item) return label + ' المختار مش موجود — اختار سجل حقيقي من القائمة';
+  if (isArchivedLocal(item) && !opts.allowArchived && opts.existingId !== id)
+    return label + ' المختار مؤرشف — فك أرشفته الأول أو اختار سجل شغال';
+  if (table === 'accounts' && item.active === false && !opts.allowInactive &&
+      opts.existingId !== id)
+    return 'الحساب المختار موقوف — اختار خزينة / بنك شغال';
+  return null;
+}
+const METHOD_ALIASES = {
+  cash: 'كاش', 'كاش': 'كاش', bank_transfer: 'تحويل بنكي',
+  'تحويل بنكي': 'تحويل بنكي', transfer: 'تحويل بنكي',
+  instapay: 'InstaPay', 'InstaPay': 'InstaPay', 'إنستاباي': 'InstaPay',
+  check: 'شيك', cheque: 'شيك', 'شيك': 'شيك',
+  vodafone_cash: 'فودافون كاش', orange_cash: 'أورانج كاش',
+  etisalat_cash: 'اتصالات كاش', we_pay: 'WE Pay'
+};
+function normalizeMethod(method) {
+  const raw = String(method || '').trim();
+  return METHOD_ALIASES[raw] || METHOD_ALIASES[raw.toLowerCase()] || raw;
+}
+function methodErrorForAccount(state, accountId, method, label) {
+  const raw = String(method || '').trim();
+  if (!raw) return 'اختار طريقة الدفع الأول';
+  const acc = byIdLocal(state.accounts, accountId);
+  if (!acc) return 'الحساب المختار مش موجود — اختار خزينة / بنك شغال';
+  if (typeof Logic.methodsForPlace === 'function' &&
+      typeof Logic.accountPlace === 'function') {
+    const allowed = Logic.methodsForPlace(Logic.accountPlace(acc));
+    if (allowed.length && !allowed.includes(normalizeMethod(raw)))
+      return (label || 'طريقة الدفع') + ' «' + raw + '» مش مناسبة لحساب «' +
+        (acc.name || '') + '» — اختار: ' + allowed.join('، ');
+  }
+  return null;
+}
+function billingAllocationsTotal(state, billingId, excludeTxId) {
+  let total = 0;
+  for (const tx of state.transactions || []) {
+    if (tx.cancelled || (excludeTxId && tx.id === excludeTxId)) continue;
+    for (const a of tx.allocations || [])
+      if (a && a.billingId === billingId) total += piastresOf(a.amount);
+  }
+  return total / 100;
+}
+function billingBaselineOf(billing) {
+  if (!billing) return 0;
+  const v = billing.legacyPaidBaseline != null ? billing.legacyPaidBaseline
+    : billing.paidBaseline != null ? billing.paidBaseline
+    : billing.legacyPaid != null ? billing.legacyPaid : null;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? moneyOf(n) : 0;
+}
+function billingPaidTotal(state, billing, excludeTxId) {
+  if (!billing) return 0;
+  if (typeof Logic.billingPaidPiasters === 'function')
+    return Logic.billingPaidPiasters(state, billing, excludeTxId) / 100;
+  let deductions = 0;
+  for (const adv of state.advances || [])
+    for (const st of adv.settlements || [])
+      if (st && st.type === 'deduction' && !st.legacySettlement &&
+          st.billingId === billing.id) deductions += piastresOf(st.amount);
+  return moneyOf(billingBaselineOf(billing) +
+    billingAllocationsTotal(state, billing.id, excludeTxId) + deductions / 100);
+}
+function openChecksCommitted(state, billingId, excludeCheckId) {
+  let total = 0;
+  for (const c of state.checks || []) {
+    if (c.billingId !== billingId || c.id === excludeCheckId) continue;
+    if (['cancelled', 'bounced', 'cleared', 'paid', 'cashed'].includes(c.status)) continue;
+    total += piastresOf(c.amount);
+  }
+  return total / 100;
+}
+function settlementTypeOf(s) {
+  return String((s && (s.type || s.kind)) || '').trim();
+}
+function settlementsTotal(settlements) {
+  return moneyOf((settlements || []).reduce((sum, s) => sum + piastresOf(s && s.amount), 0) / 100);
+}
+function normalizeSettlement(raw, existing) {
+  const s = Object.assign({}, existing || {}, raw || {});
+  const type = settlementTypeOf(s) || 'expense';
+  s.type = type; s.kind = type;
+  s.amount = moneyOf(s.amount);
+  s.date = String(s.date || '').slice(0, 10);
+  s.method = s.method || s.paymentMethod || null;
+  s.paymentMethod = s.paymentMethod || s.method || null;
+  if (type !== 'cash_return') { s.accountId = null; s.method = null; s.paymentMethod = null; }
+  s.note = String(s.note || s.notes || s.description || '').trim();
+  s.notes = s.note;
+  s.category = String(s.category || '').trim() ||
+    (type === 'cash_return' ? 'رد نقدي من عهدة'
+      : type === 'deduction' ? 'خصم من مستحق' : 'مصروفات من عهدة');
+  s.projectId = type === 'cash_return' ? null : (s.projectId || null);
+  s.budgetItemId = type === 'expense' ? (s.budgetItemId || null) : null;
+  s.billingId = type === 'deduction' ? (s.billingId || null) : null;
+  s.legacySettlement = !!(s.legacySettlement || s.legacy || type === 'legacy' ||
+    (existing && (existing.legacySettlement || existing.legacy)));
+  s.legacy = s.legacySettlement;
+  return s;
+}
+function syncAdvanceSettled(adv) {
+  adv.settlements = Array.isArray(adv.settlements) ? adv.settlements : [];
+  const total = Math.min(piastresOf(adv.amount), piastresOf(settlementsTotal(adv.settlements)));
+  adv.settled = total / 100;
+  const dates = adv.settlements.map(s => String(s.date || '')).filter(Boolean).sort();
+  adv.settledDate = dates.length ? dates[dates.length - 1] : '';
+  return adv;
+}
+/* ترحيل v25 -> v26 على حالة كاملة (قاعدة/متصفح/نسخة مستوردة).
+ * لا ينشئ سندات ولا يخصم نقدية رجعيًا: القديم legacy/cashPosted=false،
+ * وتسويته القديمة تتحول لصف expense/legacy بنفس المبلغ والتاريخ. */
+function migrateStateV26(state) {
+  if (!state || typeof state !== 'object') return { changed: false, state };
+  let changed = false;
+  const mark = (before, after) => {
+    if (JSON.stringify(before) !== JSON.stringify(after)) changed = true;
+  };
+  for (const adv of state.advances || []) {
+    if (!adv || typeof adv !== 'object') continue;
+    const before = cloneJson(adv);
+    const hadCashFields = adv.legacyAdvance !== undefined || adv.cashPosted !== undefined;
+    if (!hadCashFields) {
+      const looksNew = !!(adv.accountId && (adv.method || adv.paymentMethod));
+      adv.legacyAdvance = !looksNew;
+      adv.cashPosted = looksNew;
+    } else if (adv.legacyAdvance === true) adv.cashPosted = false;
+    else if (adv.cashPosted === true) adv.legacyAdvance = false;
+    else { adv.legacyAdvance = !!adv.legacyAdvance; adv.cashPosted = !!adv.cashPosted; }
+    if (adv.method && !adv.paymentMethod) adv.paymentMethod = adv.method;
+    if (adv.paymentMethod && !adv.method) adv.method = adv.paymentMethod;
+    if (!Array.isArray(adv.settlements)) {
+      const settled = typeof Logic.settledValue === 'function'
+        ? Logic.settledValue(adv)
+        : (adv.settled === true ? moneyOf(adv.amount) : moneyOf(adv.settled));
+      adv.settlements = settled > 0 ? [{
+        id: 'legacy-' + String(adv.id || 'advance'),
+        type: 'expense', kind: 'expense', legacy: true, legacySettlement: true,
+        amount: settled,
+        date: String(adv.settledDate || adv.date || '').slice(0, 10),
+        accountId: null, method: null, paymentMethod: null,
+        note: 'تسوية قديمة مرحّلة من v25'
+      }] : [];
+    } else {
+      adv.settlements = adv.settlements.map(s => normalizeSettlement(s, s));
+    }
+    syncAdvanceSettled(adv);
+    mark(before, adv);
+  }
+  for (const billing of state.billings || []) {
+    if (!billing || typeof billing !== 'object') continue;
+    const before = cloneJson(billing);
+    if (billing.legacyPaidBaseline == null && billing.paidBaseline == null &&
+        billing.legacyPaid == null) {
+      const oldPaid = Number(billing.paid);
+      /* نموذج Logic v26: paid القديم المجمّد هو baseline، ومدفوع
+       * المستخلص بعده baseline + تخصيصات السندات + خصومات سلف. */
+      billing.legacyPaidBaseline = typeof Logic.billingLegacyBaseline === 'function'
+        ? Logic.billingLegacyBaseline(state, billing)
+        : moneyOf(Number.isFinite(oldPaid) && oldPaid > 0 ? oldPaid : 0);
+    }
+    const baseline = billingBaselineOf(billing);
+    billing.legacyPaidBaseline = baseline;
+    billing.paidBaseline = baseline;
+    billing.paid = billingPaidTotal(state, billing);
+    mark(before, billing);
+  }
+  for (const check of state.checks || []) {
+    if (!check || typeof check !== 'object') continue;
+    const before = cloneJson(check);
+    if (check.billingId === undefined) check.billingId = null;
+    mark(before, check);
+  }
+  if (typeof Logic.normalizeStateV26 === 'function') {
+    const beforeAll = cloneJson({ advances: state.advances, billings: state.billings,
+      checks: state.checks });
+    try { Logic.normalizeStateV26(state); } catch (e) { /* fallback المحلي فوق */ }
+    for (const adv of state.advances || []) {
+      if (adv.paymentMethod && !adv.method) adv.method = adv.paymentMethod;
+      for (const st of adv.settlements || []) {
+        st.kind = st.type;
+        st.legacy = !!st.legacySettlement;
+        st.note = st.notes || st.note || '';
+        if (!st.method && st.paymentMethod) st.method = st.paymentMethod;
+      }
+    }
+    for (const billing of state.billings || [])
+      billing.paidBaseline = billing.legacyPaidBaseline;
+    mark(beforeAll, { advances: state.advances, billings: state.billings,
+      checks: state.checks });
+  }
+  for (const att of state.attachments || []) {
+    if (!att || typeof att !== 'object') continue;
+    const before = cloneJson(att);
+    const table = ATTACHMENT_ENTITY_TABLE[att.entityType];
+    const exists = !!(table && byIdLocal(state[table], att.entityId));
+    if (exists) delete att.orphaned;
+    else att.orphaned = true;
+    mark(before, att);
+  }
+  if (state.settings && typeof state.settings === 'object' &&
+      state.settings.dataSchemaVersion !== V26_SCHEMA_VERSION) {
+    /* لا نعتبر مجرد وسم الإصدار سببًا لنسخة أمان لو البيانات نفسها
+     * مرحّلة أصلًا؛ الوسم يُحفظ مع أي تحويل فعلي أو أول حفظ لاحق. */
+    state.settings.dataSchemaVersion = V26_SCHEMA_VERSION;
+  }
+  return { changed, state };
+}
+function attachmentEntityExists(state, att) {
+  const table = att && ATTACHMENT_ENTITY_TABLE[att.entityType];
+  return !!(table && byIdLocal(state[table], att.entityId));
+}
+function sanitizeSettingsForUser(settings, user) {
+  const s = Object.assign({}, settings || {});
+  s.autoBackupEncrypted = false;
+  s.autoBackupWarning = PLAIN_BACKUP_WARNING;
+  if (!user) {
+    /* شاشة الدخول تحتاج أسماء المستخدمين فقط، لا صلاحياتهم ولا النسخ. */
+    s.users = (s.users || []).map(u => ({ id: u.id, name: u.name,
+      username: u.username || u.name, active: u.active !== false }));
+    s.currentUser = null;
+    s.backupSchedule = { mode: 'off', folder: '', keep: 0 };
+    s.lastBackupAt = ''; s.lastScheduledBackupAt = '';
+    s.lastScheduledBackupPath = ''; s.lastScheduledBackupError = '';
+    s.lastMigrationError = '';
+    s.actorName = '';
+    return s;
+  }
+  if (user.role === 'admin') return s;
+  const canSettings = userCanLocal(user, 'settings', 'view');
+  if (!canSettings) {
+    s.users = (s.users || []).filter(u => u.id === user.id);
+    s.backupSchedule = { mode: 'off', folder: '', keep: 0 };
+    s.lastBackupAt = ''; s.lastScheduledBackupAt = '';
+    s.lastScheduledBackupPath = ''; s.lastScheduledBackupError = '';
+    s.lastMigrationError = '';
+    s.hasWipePassword = false;
+    s.actorName = user.name || '';
+  }
+  if (!userCanLocal(user, 'accountant', 'view') &&
+      !userCanLocal(user, 'reports', 'view') && !canSettings) {
+    s.taxRates = { vat: 14, schedule: 8, withholding: 1 };
+    s.fxRates = {};
+  }
+  return s;
+}
+function filterStateForCurrentUser(rawState) {
+  const user = currentUser();
+  const raw = cloneJson(rawState);
+  raw.settings = sanitizeSettingsForUser(raw.settings, user);
+  if (user && user.role === 'admin') return raw;
+  if (!user) {
+    for (const key of Object.keys(TABLES)) raw[key] = [];
+    raw.journal = [];
+    return raw;
+  }
+  /* لو المنطق المشترك وفّر فلترًا رسميًا نستخدمه، ثم نطبق حدودًا
+   * صلبة لا يجوز تجاوزها: مستخدمون/تدقيق/نسخ/صاحب الشركة. */
+  if (typeof Logic.filterStateForUser === 'function') {
+    try {
+      const filtered = Logic.filterStateForUser(cloneJson(rawState), cloneJson(user));
+      if (filtered && typeof filtered === 'object') {
+        filtered.settings = sanitizeSettingsForUser(
+          Object.assign({}, rawState.settings, filtered.settings || {}), user);
+        if (!userCanLocal(user, 'accountant', 'view')) {
+          filtered.auditLog = [];
+          filtered.journal = [];
+          filtered.openingEntries = [];
+          filtered.manualEntries = [];
+          filtered.chartAccounts = [];
+        }
+        if (!userCanLocal(user, 'owner', 'view'))
+          filtered.transactions = (filtered.transactions || [])
+            .filter(t => t.kind !== 'owner_in' && t.kind !== 'owner_out');
+        filtered.attachments = (filtered.attachments || []).filter(a =>
+          userCanLocal(user,
+            Logic.attachmentSection(a.entityType,
+              a.entityType === 'party'
+                ? (byIdLocal(rawState.parties, a.entityId) || {}).kind : undefined),
+            'view'));
+        return filtered;
+      }
+    } catch (e) { /* fallback محلي تحت */ }
+  }
+  const can = (section) => userCanLocal(user, section, 'view');
+  const out = raw;
+  const relevantRef = can('vouchers') || can('movements') || can('billings') ||
+    can('checks') || can('advances') || can('labor') || can('guarantees') ||
+    can('recurring') || can('warehouse') || can('purchasing') || can('dues');
+  out.accounts = can('accounts') ? raw.accounts
+    : relevantRef || can('treasury')
+      ? (raw.accounts || []).map(a => ({ id: a.id, name: a.name, type: a.type,
+          bankName: a.bankName || '', currency: a.currency || 'EGP',
+          active: a.active !== false, openingBalance: 0, responsible: '' }))
+      : [];
+  out.parties = (raw.parties || []).filter(p =>
+    can(partySectionOf(p.kind)) || relevantRef || can('projects'))
+    .map(p => can(partySectionOf(p.kind)) ? p
+      : { id: p.id, name: p.name, kind: p.kind, code: p.code || '',
+          archived: !!p.archived, openingBalance: 0, creditDays: 0 });
+  out.projects = can('projects') ? raw.projects
+    : relevantRef
+      ? (raw.projects || []).map(p => ({ id: p.id, name: p.name,
+          clientId: p.clientId || null, status: p.status || '',
+          archived: !!p.archived, contractValue: 0, retentionPct: 0 }))
+      : [];
+  out.transactions = (can('vouchers') || can('movements') || can('owner') || can('treasury'))
+    ? (raw.transactions || []).filter(t =>
+        (t.kind === 'owner_in' || t.kind === 'owner_out')
+          ? can('owner')
+          : (can('vouchers') || can('movements') || can('treasury')))
+    : [];
+  const tableSection = {
+    billings: 'billings', checks: 'checks', advances: 'advances',
+    guarantees: 'guarantees', retentionReleases: 'guarantees',
+    recurring: 'recurring', labor: 'labor', cashCounts: 'treasury',
+    budgets: 'projects', boqItems: 'projects', changeOrders: 'projects',
+    materials: 'warehouse', stockMoves: 'warehouse',
+    purchaseRequests: 'purchasing', quotations: 'purchasing',
+    purchaseOrders: 'purchasing', goodsReceipts: 'purchasing',
+    openingEntries: 'accountant', chartAccounts: 'accountant',
+    manualEntries: 'accountant', auditLog: 'accountant'
+  };
+  for (const [table, section] of Object.entries(tableSection))
+    if (!can(section)) out[table] = [];
+  out.journal = can('accountant') ? raw.journal : [];
+  out.attachments = (raw.attachments || []).filter(a => {
+    const party = a.entityType === 'party' ? byIdLocal(rawState.parties, a.entityId) : null;
+    const section = typeof Logic.attachmentSection === 'function'
+      ? Logic.attachmentSection(a.entityType, party && party.kind) : 'reports';
+    return can(section);
+  });
+  return out;
+}
+function validateVoucherRefs(tx, state, existing, opts) {
+  opts = opts || {};
+  if (typeof Logic.validateVoucher === 'function') {
+    /* تعديل المصدر نفسه (استرداد احتجاز) يحدّث سنده المرحّل؛
+     * نتحقق من السند الجديد من غير نسخته القديمة حتى لا يمنعه
+     * حارس «لا تعديل مباشر»، وفترة التاريخين مفحوصة في الحفظ. */
+    const validationState = opts.internalSource && existing
+      ? Object.assign({}, state, {
+          transactions: (state.transactions || []).filter(t => t.id !== existing.id)
+        }) : state;
+    const err = Logic.validateVoucher(tx, validationState,
+      { existingTxId: opts.internalSource && existing ? null : existing && existing.id });
+    if (err) return err;
+  }
+  const existingAccountIds = new Set(((existing && existing.lines) || []).map(l => l.accountId));
+  for (const line of tx.lines || []) {
+    const err = refError(state, 'accounts', line.accountId, 'الحساب',
+      { required: true, existingId: existingAccountIds.has(line.accountId) ? line.accountId : null });
+    if (err) return err;
+    if (line.method) {
+      const merr = methodErrorForAccount(state, line.accountId, line.method);
+      /* سندات قديمة بطرق حرة لا تُحبس عند تعديل غير مرتبط؛ الجديد صارم. */
+      if (merr && !existing) return merr;
+    }
+  }
+  const existingAllocKeys = new Set(((existing && existing.allocations) || [])
+    .map(a => [a.partyId || '', a.projectId || '', a.billingId || ''].join('|')));
+  const billingTotals = {};
+  for (const a of tx.allocations || []) {
+    const key = [a.partyId || '', a.projectId || '', a.billingId || ''].join('|');
+    const grandfather = existingAllocKeys.has(key);
+    if (tx.kind === 'owner_in' || tx.kind === 'owner_out') {
+      if (a.partyId || a.projectId || a.billingId)
+        return 'فلوس صاحب الشركة ما تتربطش بجهة أو مشروع أو مستخلص عشان ما تتحسبش مرتين في كشوفهم';
+      continue;
+    }
+    let err = refError(state, 'parties', a.partyId, 'الجهة',
+      { existingId: grandfather ? a.partyId : null });
+    if (err) return err;
+    err = refError(state, 'projects', a.projectId, 'المشروع',
+      { existingId: grandfather ? a.projectId : null });
+    if (err) return err;
+    if (a.billingId) {
+      err = refError(state, 'billings', a.billingId, 'المستخلص / الفاتورة',
+        { existingId: grandfather ? a.billingId : null });
+      if (err) return err;
+      const billing = byIdLocal(state.billings, a.billingId);
+      if (billing.partyId && a.partyId && billing.partyId !== a.partyId)
+        return 'المستخلص المربوط بتاع جهة تانية — اختار نفس الجهة عشان كشفها يتصفّى صح';
+      if (billing.projectId && a.projectId && billing.projectId !== a.projectId)
+        return 'المستخلص المربوط بتاع مشروع تاني — اختار نفس المشروع عشان أرقامه ما تتلخبطش';
+      if (billing.kind === 'client_cert' && tx.kind !== 'receipt')
+        return 'مستخلص العميل بيتحصّل بسند قبض، مش سند صرف';
+      if (billing.kind !== 'client_cert' && tx.kind !== 'payment')
+        return 'فاتورة / مستخلص المورد أو المقاول بيتدفع بسند صرف، مش سند قبض';
+      if (billing.status === 'rejected')
+        return 'المستخلص ده مرفوض — ما ينفعش يتربط بسند قبض أو صرف';
+      billingTotals[a.billingId] = (billingTotals[a.billingId] || 0) + piastresOf(a.amount);
+    }
+  }
+  for (const [billingId, amountP] of Object.entries(billingTotals)) {
+    const billing = byIdLocal(state.billings, billingId);
+    const netP = piastresOf(Logic.billingNetOf ? Logic.billingNetOf(billing) : billing.net || billing.gross);
+    const otherP = piastresOf(billingPaidTotal(state, billing, existing && existing.id));
+    const oldThisP = ((existing && existing.allocations) || [])
+      .filter(a => a.billingId === billingId)
+      .reduce((s, a) => s + piastresOf(a.amount), 0);
+    if (otherP + amountP > netP && amountP > oldThisP)
+      return 'المبلغ المربوط بالمستخلص «' + (billing.number || '') +
+        '» هيعدّي صافي المستخلص بعد المدفوع القديم والسندات السابقة — راجع المتبقي قبل الحفظ';
+  }
+  return null;
+}
+function validateBillingRefs(item, state, existing) {
+  let err = refError(state, 'parties', item.partyId, 'الجهة',
+    { required: true, existingId: existing && existing.partyId === item.partyId ? item.partyId : null });
+  if (err) return err;
+  err = refError(state, 'projects', item.projectId, 'المشروع',
+    { existingId: existing && existing.projectId === item.projectId ? item.projectId : null });
+  if (err) return err;
+  const party = byIdLocal(state.parties, item.partyId);
+  const expectedKind = { client_cert: 'client', supplier_invoice: 'supplier',
+    contractor_cert: 'contractor' }[item.kind];
+  if (party && expectedKind && party.kind && party.kind !== 'other' &&
+      party.kind !== expectedKind && !(existing && existing.partyId === item.partyId))
+    return 'الجهة المختارة نوعها مش مناسب لنوع المستخلص / الفاتورة — اختار الجهة الصح';
+  if (item.dueDate && !Logic.isDateStr(String(item.dueDate).slice(0, 10)))
+    return 'تاريخ الاستحقاق مش صحيح';
+  const paidP = piastresOf(billingPaidTotal(state,
+    Object.assign({}, item, { id: existing ? existing.id : item.id,
+      legacyPaidBaseline: existing ? billingBaselineOf(existing) : 0 })));
+  if (existing && paidP > piastresOf(item.net) &&
+      piastresOf(item.net) < piastresOf(existing.net != null ? existing.net : existing.gross))
+    return 'صافي المستخلص الجديد أقل من اللي اتدفع فعلًا (مدفوع قديم + سندات) — إلغِ سند الدفع الأول أو راجع الصافي';
+  return null;
+}
+function validateCheckItem(item, state, existing) {
+  if (!['in', 'out'].includes(item.direction)) return 'اتجاه الشيك مش معروف';
+  if (!(Number(item.amount) > 0) || !Number.isFinite(Number(item.amount)))
+    return 'مبلغ الشيك لازم يكون أكبر من صفر';
+  if (!Logic.isDateStr(String(item.issueDate || item.date || '').slice(0, 10)))
+    return 'اكتب تاريخ إصدار صحيح للشيك';
+  if (item.dueDate && !Logic.isDateStr(String(item.dueDate).slice(0, 10)))
+    return 'تاريخ استحقاق الشيك مش صحيح';
+  let err = refError(state, 'parties', item.partyId, 'الجهة',
+    { existingId: existing && existing.partyId === item.partyId ? item.partyId : null });
+  if (err) return err;
+  err = refError(state, 'projects', item.projectId, 'المشروع',
+    { existingId: existing && existing.projectId === item.projectId ? item.projectId : null });
+  if (err) return err;
+  err = refError(state, 'accounts', item.accountId, 'حساب الشيك',
+    { existingId: existing && existing.accountId === item.accountId ? item.accountId : null });
+  if (err) return err;
+  const allowedStatus = ['pending', 'under_collection', 'cleared', 'bounced',
+    'cancelled', 'paid', 'cashed'];
+  if (item.status && !allowedStatus.includes(item.status))
+    return 'حالة الشيك مش معروفة';
+  const posted = typeof Logic.isPosted === 'function' && existing
+    ? Logic.isPosted(state, 'check', existing.id) : false;
+  if (item.status === 'cleared' && !posted)
+    return 'تحصيل / صرف الشيك بيتم بزر «ترحيل» عشان الفلوس تتحرك فعلًا في الخزينة / البنك';
+  if (posted && item.status && item.status !== 'cleared')
+    return 'الشيك ده اترحّل خلاص — إلغِ سند الترحيل الأول لو عايز ترجّع حالته';
+  if (item.billingId) {
+    err = refError(state, 'billings', item.billingId, 'المستخلص / الفاتورة',
+      { existingId: existing && existing.billingId === item.billingId ? item.billingId : null });
+    if (err) return err;
+    const billing = byIdLocal(state.billings, item.billingId);
+    if (billing.partyId && item.partyId && billing.partyId !== item.partyId)
+      return 'الشيك مربوط بمستخلص بتاع جهة تانية — اختار نفس الجهة';
+    if (billing.projectId && item.projectId && billing.projectId !== item.projectId)
+      return 'الشيك مربوط بمستخلص بتاع مشروع تاني — اختار نفس المشروع';
+    if ((item.direction === 'in') !== (billing.kind === 'client_cert'))
+      return 'اتجاه الشيك مش مناسب لنوع المستخلص المربوط بيه';
+    if (!['cancelled', 'bounced'].includes(item.status || 'pending')) {
+      const netP = piastresOf(Logic.billingNetOf ? Logic.billingNetOf(billing) : billing.net || billing.gross);
+      const committedP = piastresOf(billingPaidTotal(state, billing)) +
+        piastresOf(openChecksCommitted(state, billing.id, existing && existing.id));
+      const oldAmountP = existing && existing.billingId === item.billingId
+        ? piastresOf(existing.amount) : 0;
+      if (committedP + piastresOf(item.amount) > netP &&
+          piastresOf(item.amount) > oldAmountP)
+        return 'الشيك مربوط بمستخلص ومبلغه هيعدّي المتبقي بعد المدفوع والشيكات المفتوحة — راجع المتبقي عشان الالتزام ما يتكررش';
+    }
+  }
+  if (typeof Logic.validateCheck === 'function') {
+    const logicErr = Logic.validateCheck(state, item, { existing });
+    if (logicErr) return logicErr;
+  }
+  return null;
+}
+function prepareAdvanceItem(rawItem, state, existing, data) {
+  const item = Object.assign({}, existing || {}, rawItem || {});
+  const isNew = !existing;
+  if (existing) {
+    item.id = existing.id;
+    item.voucherNo = existing.voucherNo;
+    item.legacyAdvance = !!existing.legacyAdvance;
+    item.cashPosted = !!existing.cashPosted;
+  } else {
+    item.legacyAdvance = false;
+    item.cashPosted = true;
+    if (!item.id) item.id = crypto.randomUUID();
+  }
+  item.amount = moneyOf(item.amount);
+  if (!(item.amount > 0)) return { error: 'مبلغ السلفة لازم يكون أكبر من صفر' };
+  item.date = String(item.date || '').slice(0, 10);
+  if (!Logic.isDateStr(item.date)) return { error: 'اكتب تاريخ صحيح للسلفة / العهدة' };
+  if (item.dueDate && !Logic.isDateStr(String(item.dueDate).slice(0, 10)))
+    return { error: 'تاريخ استحقاق التسوية مش صحيح' };
+  let err = refError(state, 'parties', item.partyId, 'الشخص اللي أخد السلفة',
+    { required: !(existing && !existing.partyId),
+      existingId: existing && existing.partyId === item.partyId ? item.partyId : null });
+  if (err) return { error: err };
+  err = refError(state, 'projects', item.projectId, 'مشروع السلفة',
+    { required: isNew || !!(existing && existing.projectId),
+      existingId: existing && existing.projectId === item.projectId ? item.projectId : null });
+  if (err) return { error: err };
+  if (isNew || item.cashPosted) {
+    err = refError(state, 'accounts', item.accountId, 'حساب صرف السلفة',
+      { required: true,
+        existingId: existing && existing.accountId === item.accountId ? item.accountId : null });
+    if (err) return { error: err };
+    const method = item.method || item.paymentMethod;
+    err = methodErrorForAccount(state, item.accountId, method, 'طريقة صرف السلفة');
+    if (err && (isNew || method !== (existing.method || existing.paymentMethod) ||
+        item.accountId !== existing.accountId)) return { error: err };
+    item.method = String(method || '').trim();
+    item.paymentMethod = item.method;
+  } else {
+    /* سلفة قديمة: لا حساب ولا خصم رجعي، حتى لو الواجهة بعتت حسابًا. */
+    if (!existing.accountId) item.accountId = null;
+    item.method = existing.method || existing.paymentMethod || null;
+    item.paymentMethod = item.method;
+  }
+  const existingSettlements = existing && Array.isArray(existing.settlements)
+    ? existing.settlements : [];
+  let settlements;
+  const supplied = rawItem && Array.isArray(rawItem.settlements) ? rawItem.settlements
+    : data && Array.isArray(data.settlements) ? data.settlements : null;
+  const single = (rawItem && rawItem.settlement) || (data && data.settlement) || null;
+  if (supplied) settlements = supplied.slice();
+  else if (single) settlements = existingSettlements.concat([single]);
+  else if (rawItem && rawItem.settled !== undefined) {
+    const target = rawItem.settled === true ? item.amount : moneyOf(rawItem.settled);
+    if (!Number.isFinite(Number(rawItem.settled)) && rawItem.settled !== true)
+      return { error: 'المبلغ المُسوّى مش صحيح' };
+    if (target < 0 || piastresOf(target) > piastresOf(item.amount))
+      return { error: 'المبلغ المُسوّى أكبر من مبلغ السلفة نفسها' };
+    const current = settlementsTotal(existingSettlements);
+    settlements = existingSettlements.map(s => Object.assign({}, s));
+    if (piastresOf(target) > piastresOf(current)) {
+      settlements.push({ type: 'expense', amount: moneyOf(target - current),
+        date: String(rawItem.settledDate || Logic.localDate()).slice(0, 10),
+        note: 'تسوية مسجلة من شاشة السلف / العهد' });
+    } else if (piastresOf(target) < piastresOf(current)) {
+      let excess = piastresOf(current) - piastresOf(target);
+      for (let i = settlements.length - 1; i >= 0 && excess > 0; i--) {
+        const amtP = piastresOf(settlements[i].amount);
+        if (amtP <= excess) { excess -= amtP; settlements.splice(i, 1); }
+        else { settlements[i].amount = (amtP - excess) / 100; excess = 0; }
+      }
+    }
+  } else settlements = existingSettlements.slice();
+  const seenIds = new Set();
+  const normalized = [];
+  for (const rawSettlement of settlements) {
+    if (!rawSettlement || typeof rawSettlement !== 'object')
+      return { error: 'في تسوية سلفة بياناتها مش صحيحة' };
+    const old = rawSettlement.id
+      ? existingSettlements.find(s => s.id === rawSettlement.id) : null;
+    if (rawSettlement.txId && !(old && old.txId === rawSettlement.txId))
+      return { error: 'تسوية السلفة ما تتربطش بسند قبض / صرف جاهز عشان الفلوس ما تتحسبش مرتين — سجّل التسوية من السلفة نفسها' };
+    const s = normalizeSettlement(rawSettlement, old);
+    if (!s.id) s.id = crypto.randomUUID();
+    if (seenIds.has(s.id)) return { error: 'في تسوية سلفة مكررة بنفس الرقم — راجع التسويات' };
+    seenIds.add(s.id);
+    if (!['expense', 'deduction', 'cash_return'].includes(s.type) &&
+        !(old && old.legacy && s.type === 'legacy'))
+      return { error: 'نوع تسوية السلفة مش معروف — اختار مصروف أو خصم أو رجوع نقدي' };
+    if (s.legacy && !old)
+      return { error: 'التسوية القديمة المرحّلة ما تتزودش يدويًا — اختار نوع تسوية حقيقي' };
+    if (!(s.amount > 0)) return { error: 'مبلغ تسوية السلفة لازم يكون أكبر من صفر' };
+    if (!Logic.isDateStr(s.date)) return { error: 'اكتب تاريخ صحيح لتسوية السلفة' };
+    const changedSettlement = !old || JSON.stringify(normalizeSettlement(old, old)) !==
+      JSON.stringify(s);
+    if (changedSettlement) {
+      const perr = periodError(s.date, 'تسجيل / تعديل تسوية سلفة') ||
+        (old ? periodError(old.date, 'تعديل تسوية سلفة') : null);
+      if (perr) return { error: perr };
+    }
+    if (s.type === 'cash_return') {
+      err = refError(state, 'accounts', s.accountId, 'حساب رجوع النقدية',
+        { required: true, existingId: old && old.accountId === s.accountId ? s.accountId : null });
+      if (err) return { error: err };
+      if (!s.method && typeof Logic.defaultMethodForPlace === 'function') {
+        const acc = byIdLocal(state.accounts, s.accountId);
+        s.method = Logic.defaultMethodForPlace(Logic.accountPlace(acc), '');
+        s.paymentMethod = s.method;
+      }
+      err = methodErrorForAccount(state, s.accountId, s.method, 'طريقة رجوع النقدية');
+      if (err && changedSettlement) return { error: err };
+      s.paymentMethod = s.method;
+    } else {
+      if (!s.projectId) s.projectId = item.projectId || null;
+      err = refError(state, 'projects', s.projectId, 'مشروع تسوية السلفة',
+        { existingId: old && old.projectId === s.projectId ? s.projectId : null });
+      if (err) return { error: err };
+      if (s.budgetItemId) {
+        const budget = byIdLocal(state.budgets, s.budgetItemId);
+        if (!budget) return { error: 'بند الخطة المربوط بتسوية السلفة مش موجود' };
+        if (budget.projectId && s.projectId && budget.projectId !== s.projectId)
+          return { error: 'بند الخطة المربوط بتسوية السلفة بتاع مشروع تاني' };
+      }
+      if (s.billingId) {
+        err = refError(state, 'billings', s.billingId, 'مستخلص خصم السلفة',
+          { existingId: old && old.billingId === s.billingId ? s.billingId : null });
+        if (err) return { error: err };
+        const billing = byIdLocal(state.billings, s.billingId);
+        if (billing.partyId && item.partyId && billing.partyId !== item.partyId)
+          return { error: 'خصم السلفة مربوط بمستخلص بتاع جهة تانية — اختار مستخلص نفس الشخص' };
+        if (billing.projectId && s.projectId && billing.projectId !== s.projectId)
+          return { error: 'خصم السلفة مربوط بمستخلص بتاع مشروع تاني' };
+        const netP = piastresOf(Logic.billingNetOf ? Logic.billingNetOf(billing) : billing.net || billing.gross);
+        let paidP = piastresOf(billingPaidTotal(state, billing));
+        if (old && old.billingId === s.billingId && !old.legacySettlement)
+          paidP -= piastresOf(old.amount);
+        if (paidP + piastresOf(s.amount) > netP &&
+            (!old || piastresOf(s.amount) > piastresOf(old.amount)))
+          return { error: 'خصم السلفة هيعدّي متبقي المستخلص المربوط — راجع المتبقي عشان المدفوع ما يتكررش' };
+      }
+    }
+    normalized.push(s);
+  }
+  for (const old of existingSettlements) {
+    if (!normalized.some(s => s.id === old.id)) {
+      const perr = periodError(old.date, 'حذف تسوية سلفة');
+      if (perr) return { error: perr };
+    }
+  }
+  if (piastresOf(settlementsTotal(normalized)) > piastresOf(item.amount))
+    return { error: 'مجموع تسويات السلفة أكبر من مبلغ السلفة نفسها' };
+  item.settlements = normalized;
+  syncAdvanceSettled(item);
+  item.purpose = String(item.purpose || '').trim();
+  if (typeof Logic.validateAdvance === 'function') {
+    try {
+      const checked = Logic.validateAdvance(state, cloneJson(item), existing || null);
+      if (typeof checked === 'string' && checked) return { error: checked };
+      if (checked && checked.error) return { error: checked.error };
+      if (checked && checked.item) {
+        const protectedFields = { id: item.id, voucherNo: item.voucherNo,
+          legacyAdvance: item.legacyAdvance, cashPosted: item.cashPosted,
+          settlements: item.settlements, settled: item.settled,
+          settledDate: item.settledDate };
+        Object.assign(item, checked.item, protectedFields);
+      }
+    } catch (e) { /* التحقق المحلي فوق هو الأساس */ }
+  }
+  return { item };
+}
+let pendingAttachmentFiles = [];
+function safeAttachmentPath(storedName) {
+  const base = path.basename(String(storedName || ''));
+  if (!base || base === '.' || base === '..') return null;
+  const dir = attachmentsDir();
+  const file = path.resolve(dir, base);
+  return path.dirname(file) === path.resolve(dir) ? file : null;
+}
+function cleanupAttachmentsFor(entityType, entityId) {
+  const rows = readTable('attachments')
+    .filter(a => a.entityType === entityType && a.entityId === entityId);
+  for (const att of rows) {
+    const file = att.storedName ? safeAttachmentPath(att.storedName) : null;
+    if (file) pendingAttachmentFiles.push(file);
+    db.prepare('DELETE FROM attachments WHERE id = ?').run(att.id);
+  }
+  if (txDepth === 0) flushPendingAttachmentFiles();
+  return rows.length;
+}
+function flushPendingAttachmentFiles() {
+  const files = pendingAttachmentFiles;
+  pendingAttachmentFiles = [];
+  for (const file of files) {
+    try { fs.unlinkSync(file); } catch (e) { /* الملف مش موجود أصلًا */ }
+  }
+}
+function sanitizeImportedAttachments(state) {
+  const warnings = [];
+  const seen = new Set();
+  const cleaned = [];
+  for (const raw of state.attachments || []) {
+    if (!raw || typeof raw !== 'object') { warnings.push('مرفق تالف اتشال من النسخة'); continue; }
+    const att = Object.assign({}, raw);
+    if (!attachmentEntityExists(state, att)) {
+      warnings.push('مرفق يتيم «' + (att.name || att.id || '') + '» اتستبعد عشان سجله مش موجود في النسخة');
+      continue;
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(String(att.id || '')) ||
+        String(att.id).includes('..') || seen.has(att.id)) {
+      att.originalId = att.id || null;
+      att.id = crypto.randomUUID();
+      warnings.push('رقم مرفق غير آمن أو مكرر اتبدل برقم جديد قبل الاسترجاع');
+    }
+    seen.add(att.id);
+    att.mime = String(att.mime || '').toLowerCase();
+    const ext = Logic.ATTACHMENT_MIMES && Logic.ATTACHMENT_MIMES[att.mime];
+    if (att.dataBase64) {
+      const b64 = String(att.dataBase64).replace(/\s/g, '');
+      const validB64 = /^[A-Za-z0-9+/]+={0,2}$/.test(b64) && b64.length % 4 === 0;
+      const size = validB64 ? Buffer.from(b64, 'base64').length : 0;
+      if (!ext || !validB64 || !size || size > Logic.ATTACHMENT_MAX_BYTES) {
+        delete att.dataBase64;
+        att.missing = true;
+        att.storedName = null;
+        warnings.push('ملف مرفق «' + (att.name || '') + '» غير صالح أو أكبر من الحد — اتحفظت بياناته بس من غير الملف');
+      } else {
+        att.dataBase64 = b64;
+        att.size = size;
+        att.storedName = att.id + '.' + ext;
+        delete att.missing;
+      }
+    } else {
+      att.missing = true;
+      att.storedName = ext ? att.id + '.' + ext : null;
+    }
+    delete att.orphaned;
+    cleaned.push(att);
+  }
+  state.attachments = cleaned;
+  return warnings;
+}
+function syncSourceAfterCancel(tx) {
+  const ref = tx && tx.sourceRef;
+  if (!ref || !ref.type || !ref.id) return;
+  const today = Logic.localDate();
+  if (ref.type === 'check') {
+    const check = readTable('checks').find(x => x.id === ref.id);
+    if (check) {
+      check.status = check.direction === 'in' ? 'under_collection' : 'pending';
+      check.postedTxId = null; check.postedAt = null;
+      check.statusHistory = (check.statusHistory || [])
+        .concat([{ status: check.status, date: today, note: 'إلغاء سند الترحيل' }]);
+      saveItem('checks', check);
+    }
+  } else if (ref.type === 'labor') {
+    const item = readTable('labor').find(x => x.id === ref.id);
+    if (item) {
+      item.status = 'pending'; item.postedTxId = null; item.postedAt = null;
+      saveItem('labor', item);
+    }
+  } else if (ref.type === 'recurring') {
+    const item = readTable('recurring').find(x => x.id === ref.id);
+    if (item) {
+      item.postedPeriods = (item.postedPeriods || [])
+        .filter(p => p !== ref.periodKey);
+      if (item.postedTxId === tx.id) { item.postedTxId = null; item.postedAt = null; }
+      saveItem('recurring', item);
+    }
+  } else if (ref.type === 'retentionRelease') {
+    db.prepare('DELETE FROM retention_releases WHERE id = ?').run(ref.id);
+  } else if (ref.type === 'advance' || ref.type === 'advanceSettlement' ||
+             ref.type === 'advance_cash_return') {
+    const adv = readTable('advances').find(x => x.id === ref.id);
+    if (adv) {
+      if (ref.settlementId)
+        adv.settlements = (adv.settlements || []).filter(s => s.id !== ref.settlementId);
+      else if (ref.type !== 'advance')
+        adv.settlements = (adv.settlements || []).filter(s => s.txId !== tx.id);
+      if (ref.type === 'advance') { adv.cashPosted = false; adv.legacyAdvance = true; }
+      syncAdvanceSettled(adv);
+      saveItem('advances', adv);
+    }
+  }
+}
+
+
 /* ---------- قراءة الحالة كاملة للواجهة ---------- */
 function readTable(table) {
   return db.prepare(`SELECT data FROM ${table}`).all().map(r => JSON.parse(r.data));
@@ -190,8 +1040,9 @@ function ensurePartyCodesPersist() {
   const changed = Logic.ensurePartyCodes(parties);
   for (const party of changed) saveItem('parties', party);
 }
-function getStateInternal() {
-  ensurePartyCodesPersist();
+function getStateInternal(opts) {
+  opts = opts || {};
+  if (!opts.skipPartyCodes) ensurePartyCodesPersist();
   const state = { settings: settingsState() };
   for (const [key, table] of Object.entries(TABLES)) state[key] = readTable(table);
   state.attachments = state.attachments.map(a => {
@@ -201,15 +1052,43 @@ function getStateInternal() {
     .all().map(r => JSON.parse(r.data));
   return state;
 }
-function getState() {
-  /* لو فيه مستخدمون إضافيون أو باسورد فتح ولسه ما حصلش دخول،
-   * الواجهة تشوف بيانات شاشة الدخول بس — لا فلوس ولا مشاريع. */
-  if (!currentUser() && (appUsers().length || getSetting('openPasswordHash'))) {
-    const state = { settings: settingsState(), journal: [] };
-    for (const key of Object.keys(TABLES)) state[key] = [];
-    return state;
+function migrateDbV26IfNeeded() {
+  const raw = getStateInternal({ skipPartyCodes: true });
+  const result = migrateStateV26(raw);
+  if (!result.changed) {
+    if (getSetting('dataSchemaVersion') !== String(V26_SCHEMA_VERSION))
+      setSetting('dataSchemaVersion', String(V26_SCHEMA_VERSION));
+    setSetting('lastMigrationError', '');
+    return { ok: true, changed: false };
   }
-  return getStateInternal();
+  const bak = autoBackup('pre-v26-migration', { skipPartyCodes: true });
+  if (!bak.ok) {
+    setSetting('lastMigrationError', bak.error);
+    return { ok: false, changed: false, error: bak.error };
+  }
+  transaction(() => {
+    for (const item of raw.advances || []) saveItem('advances', item);
+    for (const item of raw.billings || []) saveItem('billings', item);
+    for (const item of raw.checks || []) saveItem('checks', item);
+    for (const item of raw.attachments || []) {
+      const meta = Object.assign({}, item); delete meta.dataBase64;
+      saveItem('attachments', meta);
+    }
+    setSetting('dataSchemaVersion', String(V26_SCHEMA_VERSION));
+    setSetting('lastMigrationError', '');
+  });
+  audit('settings', 'settings', null, 'ترحيل البيانات إلى v26',
+    'نسخة أمان قبل الترحيل: ' + (bak.name || '') +
+    ' — السلف القديمة legacy بلا خصم رجعي، ومدفوع المستخلصات بقى baseline ثابت');
+  return { ok: true, changed: true, backupPath: bak.path, backupName: bak.name,
+    warning: bak.warning || PLAIN_BACKUP_WARNING };
+}
+function getState() {
+  /* قبل الدخول: بيانات شاشة الدخول بس. وبعد دخول مستخدم مقيد:
+   * فلترة فعلية في طبقة الحفظ، لا إخفاء شاشات فقط. */
+  const authConfigured = appUsers().length || getSetting('openPasswordHash');
+  if (!currentUser() && !authConfigured) return getStateInternal();
+  return filterStateForCurrentUser(getStateInternal());
 }
 
 /* ---------- حفظ عام ---------- */
@@ -243,19 +1122,39 @@ function saveVoucher(tx, opts) {
     return { ok: false, error: 'السند ده ملغي وقيده العكسي متسجل — ما ينفعش يتعدل. اعمل سند جديد لو محتاج تصحيح' };
   if (tx.cancelled && !opts.fromCancel)
     return { ok: false, error: 'إلغاء السند بيتم من زر الإلغاء عشان يتسجل سببه وقيده العكسي' };
-  const err = Logic.validateVoucher(tx, getState());
+  /* sourceRef يكتبه البرنامج وحده عند الترحيل من المصدر. العميل
+   * لا يزوّره، وسند الترحيل لا يُعدّل مباشرة حتى لا يختلف عن
+   * الشيك/اليومية/المتكرر/الاحتجاز الذي أنشأه. */
+  if (!opts.internalSource) {
+    if (existing && existing.sourceRef)
+      return { ok: false, error: 'ده سند ترحيل مربوط بمصدره — ما يتعدلش مباشرة عشان الأرقام ما تختلفش. عدّل المصدر نفسه، أو إلغِ السند وسيتزامن المصدر تلقائيًا' };
+    if (tx.sourceRef)
+      return { ok: false, error: 'ربط السند بمصدر ترحيل بيتم من البرنامج بس — احفظ السند العادي من غير ربط مصدر' };
+    delete tx.sourceRef;
+  } else if (existing && existing.sourceRef) {
+    tx.sourceRef = existing.sourceRef;
+  }
+  if (existing && tx.kind !== existing.kind)
+    return { ok: false, error: 'نوع السند ما يتغيرش بعد تسجيله — إلغِ السند واعمل سند جديد بالنوع الصح' };
+  if (existing) {
+    tx.voucherNo = existing.voucherNo;
+    delete tx.cancelledAt; delete tx.cancelReason; delete tx.cancelledBy;
+  }
+  const err = validateVoucherRefs(tx, getStateInternal(), existing, opts);
   if (err) return { ok: false, error: err };
   const perr = periodError(tx.date, existing ? 'تعديل سند' : 'تسجيل سند') ||
     (existing ? periodError(existing.date, 'تعديل سند') : null);
   if (perr) return { ok: false, error: perr };
   if (!tx.id) tx.id = crypto.randomUUID();
-  if (!tx.voucherNo) tx.voucherNo = nextVoucherNo(tx.kind);
-  tx.cancelled = !!tx.cancelled;
+  if (!tx.voucherNo || readTable('transactions')
+      .some(x => x.id !== tx.id && x.voucherNo === tx.voucherNo))
+    tx.voucherNo = nextVoucherNo(tx.kind);
+  tx.cancelled = false;
   transaction(() => {
     saveItem('transactions', tx);
     db.prepare("DELETE FROM journal WHERE tx_id = ? AND " +
       "COALESCE(json_extract(data,'$.type'),'') != 'reversal'").run(tx.id);
-    const entry = Logic.buildJournal(getState(), tx);
+    const entry = Logic.buildJournal(getStateInternal(), tx);
     if (!Logic.journalBalanced(entry)) throw new Error('القيد المحاسبي غير متوازن');
     entry.id = crypto.randomUUID();
     entry.txId = tx.id;
@@ -264,7 +1163,7 @@ function saveVoucher(tx, opts) {
   });
   if (!opts.skipAudit)
     audit(existing ? 'update' : 'create', 'transaction', tx.id,
-      'سند ' + (tx.voucherNo || '') + ' — ' + Logic.fmt(Logic.txEgpTotal(getState(), tx)) + ' جنيه',
+      'سند ' + (tx.voucherNo || '') + ' — ' + Logic.fmt(Logic.txEgpTotal(getStateInternal(), tx)) + ' جنيه',
       (tx.description || '') + ' بتاريخ ' + tx.date);
   return { ok: true, state: getState() };
 }
@@ -278,11 +1177,15 @@ function cancelVoucher(id, opts) {
   if (!row) return { ok: false, error: 'العملية غير موجودة' };
   const tx = JSON.parse(row.data);
   if (tx.cancelled) return { ok: false, error: 'السند ده ملغي أصلًا' };
+  if (typeof Logic.postedTxCancelError === 'function') {
+    const srcErr = Logic.postedTxCancelError(getStateInternal(), tx);
+    if (srcErr) return { ok: false, error: srcErr };
+  }
   const today = Logic.localDate();
   const perr = periodError(tx.date, 'إلغاء سند') || periodError(today, 'إلغاء سند');
   if (perr) return { ok: false, error: perr };
   const reason = String(opts.reason || '').trim();
-  const state = getState();
+  const state = getStateInternal();
   let original = state.journal.find(e => e.txId === tx.id && e.type !== 'reversal');
   transaction(() => {
     if (!original) {
@@ -305,9 +1208,12 @@ function cancelVoucher(id, opts) {
     tx.cancelReason = reason;
     tx.cancelledBy = actorName();
     saveItem('transactions', tx);
+    /* إلغاء مشروع لسند ترحيل: المصدر يرجع لحالته قبل الترحيل في
+     * نفس المعاملة (شيك/يومية/متكرر/احتجاز/سلفة). */
+    syncSourceAfterCancel(tx);
   });
   audit('cancel', 'transaction', tx.id,
-    'سند ' + (tx.voucherNo || '') + ' — ' + Logic.fmt(Logic.txEgpTotal(getState(), tx)) + ' جنيه',
+    'سند ' + (tx.voucherNo || '') + ' — ' + Logic.fmt(Logic.txEgpTotal(getStateInternal(), tx)) + ' جنيه',
     reason ? 'سبب الإلغاء: ' + reason : 'إلغاء من غير سبب مكتوب');
   return { ok: true, state: getState() };
 }
@@ -319,6 +1225,10 @@ function archiveItem(table, id, archived) {
   const row = db.prepare(`SELECT data FROM ${sqlTable} WHERE id = ?`).get(id);
   if (!row) return { ok: false, error: 'السجل مش موجود' };
   const item = JSON.parse(row.data);
+  if (table === 'billings') {
+    const perr = periodError(item.date, archived ? 'أرشفة مستخلص' : 'فك أرشفة مستخلص');
+    if (perr) return { ok: false, error: perr };
+  }
   Logic.setArchived(item, !!archived, Logic.localDate());
   saveItem(sqlTable, item);
   audit(archived ? 'archive' : 'restore',
@@ -329,7 +1239,7 @@ function archiveItem(table, id, archived) {
 }
 function deleteItem(table, id) {
   if (!Logic.ARCHIVE_TABLES.includes(table)) return { ok: false, error: 'الحذف الفعلي مش متاح للنوع ده — الأرشفة هي الطريق' };
-  const state = getState();
+  const state = getStateInternal();
   const item = (state[table] || []).find(x => x.id === id);
   if (!item) return { ok: false, error: 'السجل مش موجود' };
   const refs = Logic.movementRefs(state, table, id);
@@ -338,7 +1248,12 @@ function deleteItem(table, id) {
     const perr = periodError(item.date, 'حذف مستخلص');
     if (perr) return { ok: false, error: perr };
   }
-  db.prepare(`DELETE FROM ${TABLES[table]} WHERE id = ?`).run(id);
+  transaction(() => {
+    const entityType = { parties: 'party', projects: 'project', billings: 'billing' }[table];
+    if (entityType) cleanupAttachmentsFor(entityType, id);
+    db.prepare(`DELETE FROM ${TABLES[table]} WHERE id = ?`).run(id);
+  });
+  flushPendingAttachmentFiles();
   audit('delete',
     table === 'parties' ? 'party' : table === 'projects' ? 'project'
     : table === 'materials' ? 'material' : 'billing',
@@ -347,29 +1262,41 @@ function deleteItem(table, id) {
 }
 /* ترحيل فعلي: سند حقيقي + تحديث المصدر في نفس الـtransaction */
 function postSource(build, applySource, meta) {
-  const built = build(getState());
+  const built = build(getStateInternal());
   if (built.error) return { ok: false, error: built.error };
   const tx = built.tx;
   tx.id = crypto.randomUUID();
-  tx.voucherNo = Logic.nextVoucherNo(getState(), tx.kind);
+  tx.voucherNo = Logic.nextVoucherNo(getStateInternal(), tx.kind);
   let result;
-  transaction(() => {
-    result = saveVoucher(tx, { skipAudit: true });
-    if (result.ok === false) throw new Error(result.error || 'ما اترحّلش');
-    applySource(tx, built);
-  });
+  try {
+    transaction(() => {
+      result = saveVoucher(tx, { skipAudit: true, internalSource: true });
+      if (result.ok === false) throw new Error(result.error || 'ما اترحّلش');
+      applySource(tx, built);
+    });
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : 'ما اترحّلش' };
+  }
   audit('post', (meta && meta.entityType) || 'transaction',
     (meta && meta.entityId) || tx.id,
     ((meta && meta.label) || 'ترحيل') + ' — سند ' + tx.voucherNo,
-    Logic.fmt(Logic.txEgpTotal(getState(), tx)) + ' جنيه بتاريخ ' + tx.date);
+    Logic.fmt(Logic.txEgpTotal(getStateInternal(), tx)) + ' جنيه بتاريخ ' + tx.date);
   return { ok: true, state: getState(), voucherNo: tx.voucherNo, txId: tx.id };
 }
 function postCheck(data) {
   const row = db.prepare('SELECT data FROM checks WHERE id = ?').get(data.id);
   if (!row) return { ok: false, error: 'الشيك مش موجود' };
   const check = JSON.parse(row.data);
+  const checkErr = validateCheckItem(check, getStateInternal(), check);
+  if (checkErr && check.status !== 'cleared') return { ok: false, error: checkErr };
   return postSource(
-    (state) => Logic.buildCheckPosting(state, check, data),
+    (state) => {
+      const built = Logic.buildCheckPosting(state, check, data);
+      if (built && built.tx && check.billingId && built.tx.allocations &&
+          built.tx.allocations[0])
+        built.tx.allocations[0].billingId = check.billingId;
+      return built;
+    },
     (tx) => {
       check.status = 'cleared';
       check.accountId = tx.lines[0].accountId;
@@ -414,7 +1341,7 @@ function syncProjectValue(projectId) {
   const row = db.prepare('SELECT data FROM projects WHERE id = ?').get(projectId);
   if (!row) return;
   const project = JSON.parse(row.data);
-  const state = getState();
+  const state = getStateInternal();
   if (Logic.hasBoq(state, projectId)) {
     project.contractValue = Logic.boqTotal(state, projectId);
     saveItem('projects', project);
@@ -423,7 +1350,15 @@ function syncProjectValue(projectId) {
 function saveBoqItem(item) {
   item = item || {};
   const existing = readTable('boq_items').find(x => x.id === item.id);
-  const err = Logic.validateBoqItem(getState(), item, existing);
+  const state = getStateInternal();
+  let err = refError(state, 'projects', item.projectId, 'مشروع المقايسة',
+    { required: true, existingId: existing && existing.projectId === item.projectId ? item.projectId : null });
+  if (err) return { ok: false, error: err };
+  err = retroactiveProjectError(state, item.projectId, 'تغيير المقايسة وقيمة العقد') ||
+    (existing && existing.projectId !== item.projectId
+      ? retroactiveProjectError(state, existing.projectId, 'نقل بند مقايسة من مشروع له حركات مقفلة') : null);
+  if (err) return { ok: false, error: err };
+  err = Logic.validateBoqItem(state, item, existing);
   if (err) return { ok: false, error: err };
   item.quantity = Logic.qtyRound(item.quantity);
   item.unitPrice = Logic.money(item.unitPrice);
@@ -435,7 +1370,11 @@ function saveBoqItem(item) {
 }
 function deleteBoqItem(id) {
   const item = readTable('boq_items').find(x => x.id === id);
-  const err = Logic.boqItemDeleteError(getState(), item);
+  const state = getStateInternal();
+  let err = item ? retroactiveProjectError(state, item.projectId,
+    'حذف بند مقايسة وتغيير قيمة العقد') : null;
+  if (err) return { ok: false, error: err };
+  err = Logic.boqItemDeleteError(state, item);
   if (err) return { ok: false, error: err };
   transaction(() => {
     db.prepare('DELETE FROM boq_items WHERE id = ?').run(id);
@@ -446,7 +1385,11 @@ function deleteBoqItem(id) {
 }
 function deleteBudget(id) {
   const item = readTable('budgets').find(x => x.id === id);
-  const err = Logic.budgetDeleteError(getState(), id);
+  const state = getStateInternal();
+  let err = item ? retroactiveProjectError(state, item.projectId,
+    'حذف بند خطة من فترة مقفلة') : null;
+  if (err) return { ok: false, error: err };
+  err = Logic.budgetDeleteError(state, id);
   if (err) return { ok: false, error: err };
   db.prepare('DELETE FROM budgets WHERE id = ?').run(id);
   audit('delete', 'budget', id,
@@ -456,7 +1399,16 @@ function deleteBudget(id) {
 function saveChangeOrder(item) {
   item = item || {};
   item.status = item.status || 'draft';
-  const err = Logic.validateChangeOrder(getState(), item);
+  const state = getStateInternal();
+  const existingCo = readTable('change_orders').find(x => x.id === item.id);
+  let err = refError(state, 'projects', item.projectId, 'مشروع أمر التغيير',
+    { required: true, existingId: existingCo && existingCo.projectId === item.projectId ? item.projectId : null });
+  if (err) return { ok: false, error: err };
+  err = periodError(item.date, existingCo ? 'تعديل أمر تغيير' : 'تسجيل أمر تغيير') ||
+    (existingCo ? periodError(existingCo.date, 'تعديل أمر تغيير') : null) ||
+    retroactiveProjectError(state, item.projectId, 'تغيير أمر تغيير وقيمة العقد');
+  if (err) return { ok: false, error: err };
+  err = Logic.validateChangeOrder(state, item);
   if (err) return { ok: false, error: err };
   if (!item.number) {
     const max = readTable('change_orders').reduce((m, c) => {
@@ -478,6 +1430,9 @@ function deleteChangeOrder(id) {
   if (!item) return { ok: false, error: 'أمر التغيير مش موجود' };
   if (item.status === 'approved')
     return { ok: false, error: 'أمر التغيير المعتمد ما يتحذفش — غيّر حالته لمرفوض لو الاعتماد اتلغى، والسجل يفضل موجود' };
+  const perr = periodError(item.date, 'حذف أمر تغيير') ||
+    retroactiveProjectError(getStateInternal(), item.projectId, 'حذف أمر تغيير وتغيير قيمة العقد');
+  if (perr) return { ok: false, error: perr };
   transaction(() => {
     db.prepare('DELETE FROM change_orders WHERE id = ?').run(id);
     syncProjectValue(item.projectId);
@@ -487,20 +1442,27 @@ function deleteChangeOrder(id) {
 }
 /* استرداد احتجاز: سند قبض/صرف فعلي + سجل استرداد في نفس الـtransaction */
 function releaseRetention(data) {
-  const perr = periodError(data && data.date, 'تسجيل استرداد احتجاز');
+  data = data || {};
+  const perr = periodError(data.date, 'تسجيل استرداد احتجاز');
   if (perr) return { ok: false, error: perr };
+  const state = getStateInternal();
+  const rerr = refError(state, 'parties', data.partyId, 'جهة استرداد الاحتجاز', { required: true }) ||
+    refError(state, 'projects', data.projectId, 'مشروع استرداد الاحتجاز', { required: true }) ||
+    refError(state, 'accounts', data.accountId, 'حساب استرداد الاحتجاز', { required: true }) ||
+    (data.billingId ? refError(state, 'billings', data.billingId, 'مستخلص الاحتجاز') : null);
+  if (rerr) return { ok: false, error: rerr };
   const releaseId = crypto.randomUUID();
-  const built = Logic.buildRetentionRelease(getState(), Object.assign({}, data, { id: releaseId }));
+  const built = Logic.buildRetentionRelease(getStateInternal(), Object.assign({}, data, { id: releaseId }));
   if (built.error) return { ok: false, error: built.error };
   const tx = built.tx;
   tx.id = crypto.randomUUID();
-  tx.voucherNo = Logic.nextVoucherNo(getState(), tx.kind);
+  tx.voucherNo = Logic.nextVoucherNo(getStateInternal(), tx.kind);
   built.release.txId = tx.id;
   built.release.voucherNo = tx.voucherNo;
   transaction(() => {
-    const r = saveVoucher(tx, { skipAudit: true });
-    if (r.ok === false) throw new Error(r.error || 'ما اتسجلش الاسترداد');
     saveItem('retention_releases', built.release);
+    const r = saveVoucher(tx, { skipAudit: true, internalSource: true });
+    if (r.ok === false) throw new Error(r.error || 'ما اتسجلش الاسترداد');
   });
   audit('create', 'retentionRelease', built.release.id,
     'استرداد احتجاز — ' + Logic.fmt(built.release.amount) + ' جنيه — سند ' + tx.voucherNo,
@@ -513,14 +1475,14 @@ function saveMaterial(item) {
   item = item || {};
   const existing = readTable('materials').find(x => x.id === item.id);
   Logic.mergeProtectedFields(existing, item);
-  const err = Logic.validateMaterial(getState(), item, existing);
+  const err = Logic.validateMaterial(getStateInternal(), item, existing);
   if (err) return { ok: false, error: err };
   item.name = String(item.name).trim();
   item.unit = String(item.unit).trim();
   item.minQty = Number(item.minQty) > 0 ? Logic.qtyRound(item.minQty) : 0;
   if (!item.id) item.id = crypto.randomUUID();
   if (existing && existing.code) item.code = existing.code;
-  else if (!item.code) item.code = Logic.nextMaterialCode(getState());
+  else if (!item.code) item.code = Logic.nextMaterialCode(getStateInternal());
   saveItem('materials', item);
   audit(existing ? 'update' : 'create', 'material', item.id,
     item.code + ' — ' + item.name + ' (' + item.unit + ')', '');
@@ -529,7 +1491,7 @@ function saveMaterial(item) {
 /* حركة مخزن: وارد بمورد ينشئ مستحق المورد معها في نفس الـtransaction */
 function saveStockMove(data) {
   data = data || {};
-  const state = getState();
+  const state = getStateInternal();
   const existing = data.id ? readTable('stock_moves').find(x => x.id === data.id) : null;
   if (existing && existing.receiptId)
     return { ok: false, error: 'الحركة دي جزء من إذن استلام مواد — عدّل إذن الاستلام نفسه من «كل الحركات» عشان المخزن ومستحق المورد يفضلوا مترابطين' };
@@ -542,7 +1504,18 @@ function saveStockMove(data) {
     if (bil && Logic.billingPaid(state, bil) > 0.005)
       return { ok: false, error: 'وارد المخزن ده اتدفع منه للمورد — إلغِ سند الدفع الأول وبعدين عدّل الوارد' };
   }
+  const sperr = periodError(data.date || (existing && existing.date),
+      existing ? 'تعديل حركة مخزن' : 'تسجيل حركة مخزن') ||
+    (existing ? periodError(existing.date, 'تعديل حركة مخزن') : null);
+  if (sperr) return { ok: false, error: sperr };
   const raw = Object.assign({}, existing || {}, data);
+  const rerr = refError(state, 'materials', raw.materialId, 'صنف المخزن',
+      { required: true, existingId: existing && existing.materialId === raw.materialId ? raw.materialId : null }) ||
+    refError(state, 'parties', raw.supplierId, 'مورد حركة المخزن',
+      { existingId: existing && existing.supplierId === raw.supplierId ? raw.supplierId : null }) ||
+    refError(state, 'projects', raw.projectId, 'مشروع حركة المخزن',
+      { existingId: existing && existing.projectId === raw.projectId ? raw.projectId : null });
+  if (rerr) return { ok: false, error: rerr };
   if (!raw.id) raw.id = crypto.randomUUID();
   if (existing) {
     raw.number = existing.number;
@@ -564,34 +1537,46 @@ function saveStockMove(data) {
   const prepared = Logic.prepareStockMove(stateWithout, raw);
   if (prepared.error) return { ok: false, error: prepared.error };
   const mv = prepared.move;
+  if (prepared.billing) {
+    const oldBilling = existing && existing.billingId
+      ? byIdLocal(state.billings, existing.billingId) : null;
+    prepared.billing.legacyPaidBaseline = oldBilling ? billingBaselineOf(oldBilling) : 0;
+    prepared.billing.paidBaseline = prepared.billing.legacyPaidBaseline;
+    prepared.billing.paid = billingPaidTotal(state, prepared.billing);
+  }
   transaction(() => {
     saveItem('stock_moves', mv);
     if (prepared.billing) {
       prepared.billing.number = mv.number;
       saveItem('billings', prepared.billing);
     } else if (existing && existing.billingId) {
+      cleanupAttachmentsFor('billing', existing.billingId);
       db.prepare('DELETE FROM billings WHERE id = ?').run(existing.billingId);
     }
   });
-  const mat = Logic.byId(getState().materials, mv.materialId);
+  flushPendingAttachmentFiles();
+  const mat = Logic.byId(getStateInternal().materials, mv.materialId);
   audit(existing ? 'update' : 'create', 'stockMove', mv.id,
     (Logic.STOCK_KIND[mv.kind] || mv.kind) + ' ' + mv.number + ' — ' +
     ((mat && mat.name) || '') + ' ' + mv.qty + ' ' + ((mat && mat.unit) || '') +
     ' — ' + Logic.fmt(mv.amount) + ' جنيه',
-    Logic.locationLabel(getState(), mv.locationId) + ' بتاريخ ' + mv.date);
+    Logic.locationLabel(getStateInternal(), mv.locationId) + ' بتاريخ ' + mv.date);
   return { ok: true, state: getState(), id: mv.id, number: mv.number };
 }
 function savePurchaseRequest(item) {
   item = item || {};
   const existing = readTable('purchase_requests').find(x => x.id === item.id);
   if (existing && existing.status !== 'draft' &&
-      (state => (state.quotations || []).some(q => q.requestId === existing.id))(getState()))
+      (state => (state.quotations || []).some(q => q.requestId === existing.id))(getStateInternal()))
     return { ok: false, error: 'طلب الشراء ده عليه عروض أسعار أصلًا — ما ينفعش تعدّل بنوده، اعمل طلب جديد بالتعديل' };
-  const prepared = Logic.validatePurchaseRequest(getState(), item);
+  const perr = periodError(item.date, existing ? 'تعديل طلب شراء' : 'تسجيل طلب شراء') ||
+    (existing ? periodError(existing.date, 'تعديل طلب شراء') : null);
+  if (perr) return { ok: false, error: perr };
+  const prepared = Logic.validatePurchaseRequest(getStateInternal(), item);
   if (prepared.error) return { ok: false, error: prepared.error };
   const doc = prepared.item;
   if (!doc.id) doc.id = crypto.randomUUID();
-  if (!doc.number) doc.number = Logic.nextDocNo(getState(), 'purchaseRequests', 'طلب شراء');
+  if (!doc.number) doc.number = Logic.nextDocNo(getStateInternal(), 'purchaseRequests', 'طلب شراء');
   saveItem('purchase_requests', doc);
   audit(existing ? 'update' : 'create', 'purchaseRequest', doc.id,
     doc.number + ' — ' + (Logic.PR_STATUS[doc.status] || doc.status),
@@ -622,13 +1607,16 @@ function saveQuotation(item) {
   if (existing && readTable('purchase_orders')
       .some(o => o.quotationId === existing.id && o.status !== 'cancelled'))
     return { ok: false, error: 'العرض ده اتعمل منه أمر توريد أصلًا — ما ينفعش تعدّل أسعاره' };
-  const prepared = Logic.validateQuotation(getState(), item);
+  const perr = periodError(item.date, existing ? 'تعديل عرض سعر' : 'تسجيل عرض سعر') ||
+    (existing ? periodError(existing.date, 'تعديل عرض سعر') : null);
+  if (perr) return { ok: false, error: perr };
+  const prepared = Logic.validateQuotation(getStateInternal(), item);
   if (prepared.error) return { ok: false, error: prepared.error };
   const doc = prepared.item;
   if (!doc.id) doc.id = crypto.randomUUID();
-  if (!doc.number) doc.number = Logic.nextDocNo(getState(), 'quotations', 'عرض سعر');
+  if (!doc.number) doc.number = Logic.nextDocNo(getStateInternal(), 'quotations', 'عرض سعر');
   saveItem('quotations', doc);
-  const sup = Logic.byId(getState().parties, doc.supplierId);
+  const sup = Logic.byId(getStateInternal().parties, doc.supplierId);
   audit(existing ? 'update' : 'create', 'quotation', doc.id,
     doc.number + ' — ' + ((sup && sup.name) || '') + ' — ' +
     Logic.fmt(doc.total) + ' جنيه', '');
@@ -652,7 +1640,7 @@ function selectQuotation(data) {
       saveItem('quotations', q);
     }
   });
-  const sup = Logic.byId(getState().parties, quote.supplierId);
+  const sup = Logic.byId(getStateInternal().parties, quote.supplierId);
   audit('update', 'quotation', quote.id,
     'اعتماد عرض ' + (quote.number || '') + ' — ' + ((sup && sup.name) || '') +
     ' — ' + Logic.fmt(Logic.quotationTotal(quote)) + ' جنيه',
@@ -661,13 +1649,15 @@ function selectQuotation(data) {
 }
 function createPurchaseOrder(data) {
   data = data || {};
-  const prepared = Logic.buildPurchaseOrder(getState(),
+  const perr = periodError(data.date, 'تسجيل أمر توريد');
+  if (perr) return { ok: false, error: perr };
+  const prepared = Logic.buildPurchaseOrder(getStateInternal(),
     Object.assign({}, data, { id: crypto.randomUUID() }));
   if (prepared.error) return { ok: false, error: prepared.error };
   const doc = prepared.item;
-  doc.number = Logic.nextDocNo(getState(), 'purchaseOrders', 'أمر توريد');
+  doc.number = Logic.nextDocNo(getStateInternal(), 'purchaseOrders', 'أمر توريد');
   saveItem('purchase_orders', doc);
-  const sup = Logic.byId(getState().parties, doc.supplierId);
+  const sup = Logic.byId(getStateInternal().parties, doc.supplierId);
   audit('create', 'purchaseOrder', doc.id,
     doc.number + ' — ' + ((sup && sup.name) || '') + ' — ' +
     Logic.fmt(doc.total) + ' جنيه',
@@ -692,11 +1682,27 @@ function saveGoodsReceipt(data) {
   const existing = data.id
     ? readTable('goods_receipts').find(x => x.id === data.id) : null;
   if (data.id && !existing) return { ok: false, error: 'إذن الاستلام مش موجود' };
-  const state = getState();
+  const state = getStateInternal();
   if (existing) {
     const guard = Logic.movementDeleteError(state, 'goodsReceipt', existing.id);
     if (guard) return { ok: false, error: guard.replace('احذف', 'عدّل') };
   }
+  const gperr = periodError(data.date || (existing && existing.date),
+      existing ? 'تعديل إذن استلام' : 'تسجيل إذن استلام') ||
+    (existing ? periodError(existing.date, 'تعديل إذن استلام') : null);
+  if (gperr) return { ok: false, error: gperr };
+  const grOrder = data.orderId ? byIdLocal(state.purchaseOrders, data.orderId) : null;
+  if (!data.supplierId && grOrder) data = Object.assign({}, data, { supplierId: grOrder.supplierId });
+  if (!data.projectId && grOrder && grOrder.projectId)
+    data = Object.assign({}, data, { projectId: grOrder.projectId });
+  const grerr = refError(state, 'parties', data.supplierId || (existing && existing.supplierId),
+      'مورد إذن الاستلام', { required: true,
+        existingId: existing && existing.supplierId === data.supplierId ? data.supplierId : null }) ||
+    refError(state, 'projects', data.projectId || (existing && existing.projectId),
+      'مشروع إذن الاستلام',
+      { existingId: existing && existing.projectId === data.projectId ? data.projectId : null }) ||
+    (data.orderId ? refError(state, 'purchaseOrders', data.orderId, 'أمر التوريد') : null);
+  if (grerr) return { ok: false, error: grerr };
   const receiptId = existing ? existing.id : crypto.randomUUID();
   const billingId = existing ? existing.billingId : crypto.randomUUID();
   const number = existing ? existing.number
@@ -716,6 +1722,11 @@ function saveGoodsReceipt(data) {
   if (prepared.error) return { ok: false, error: prepared.error };
   prepared.receipt.number = number;
   prepared.billing.number = number;
+  const oldBilling = existing && existing.billingId
+    ? byIdLocal(state.billings, existing.billingId) : null;
+  prepared.billing.legacyPaidBaseline = oldBilling ? billingBaselineOf(oldBilling) : 0;
+  prepared.billing.paidBaseline = prepared.billing.legacyPaidBaseline;
+  prepared.billing.paid = billingPaidTotal(state, prepared.billing);
   transaction(() => {
     if (existing)
       db.prepare("DELETE FROM stock_moves WHERE json_extract(data,'$.receiptId') = ?")
@@ -724,11 +1735,11 @@ function saveGoodsReceipt(data) {
     for (const mv of prepared.moves) saveItem('stock_moves', mv);
     saveItem('billings', prepared.billing);
   });
-  const sup = Logic.byId(getState().parties, prepared.receipt.supplierId);
+  const sup = Logic.byId(getStateInternal().parties, prepared.receipt.supplierId);
   audit(existing ? 'update' : 'create', 'goodsReceipt', receiptId,
     number + ' — ' + ((sup && sup.name) || '') + ' — ' +
     Logic.fmt(prepared.receipt.total) + ' جنيه',
-    Logic.locationLabel(getState(), prepared.receipt.locationId) +
+    Logic.locationLabel(getStateInternal(), prepared.receipt.locationId) +
     ' بتاريخ ' + prepared.receipt.date);
   return { ok: true, state: getState(), id: receiptId, number };
 }
@@ -738,26 +1749,20 @@ function saveGoodsReceipt(data) {
 function deleteMovement(data) {
   data = data || {};
   const type = data.type, id = data.id;
-  const state0 = getState();
+  const state0 = getStateInternal();
   let section = Logic.movementSectionOf(type);
   if (type === 'transaction') {
     const tx0 = (state0.transactions || []).find(x => x.id === id);
     if (tx0 && (tx0.kind === 'owner_in' || tx0.kind === 'owner_out')) section = 'owner';
   }
-  const perr = Logic.permissionError(
-    state0.settings && state0.settings.currentUser, section, 'delete');
+  const user = currentUser();
+  let perr = permissionErrorLocal(user, section, 'delete');
+  if (!perr && type === 'retentionRelease')
+    perr = permissionErrorLocal(user, 'vouchers', 'delete');
   if (perr) return { ok: false, error: perr };
   const err = Logic.movementDeleteError(state0, type, id);
   if (err) return { ok: false, error: err };
-  if (type === 'transaction')
-    return cancelVoucher(id, { reason: data.reason || 'حذف من كل الحركات' });
-  if (type === 'budget') return deleteBudget(id);
-  if (type === 'boqItem') return deleteBoqItem(id);
-  if (type === 'changeOrder') return deleteChangeOrder(id);
-  if (type === 'openingEntry') return deleteOpeningEntry(id);
-  if (type === 'manualEntry') return deleteManualEntry(id);
-  if (type === 'purchaseOrder') return cancelPurchaseOrder({ id });
-  const state = getState();
+  /* فحص فترة محلي إضافي لكل نوع، حتى لو المنطق المشترك اتغير. */
   const tableByType = {
     advance: 'advances', labor: 'labor', guarantee: 'guarantees',
     recurring: 'recurring', check: 'checks', billing: 'billings',
@@ -772,13 +1777,60 @@ function deleteMovement(data) {
     quotation: 'quotation', goodsReceipt: 'goodsReceipt',
     cashCount: 'cashCount', retentionRelease: 'retentionRelease'
   };
+  const attachmentTypeByType = {
+    advance: 'advance', guarantee: 'guarantee', check: 'check',
+    billing: 'billing', goodsReceipt: 'goodsReceipt'
+  };
+  const targetTable = tableByType[type];
+  const target = targetTable ? byIdLocal(state0[targetTable], id) : null;
+  if (type === 'advance' && target) {
+    const settlements = Array.isArray(target.settlements) ? target.settlements : [];
+    if (settlements.length)
+      return { ok: false, error: 'السلفة دي عليها تسويات مسجلة — إلغِ التسويات الأول من «كل الحركات» وبعدين احذف السلفة، عشان النقدية والتكلفة ما يختفوش فجأة' };
+    const aerr = periodError(target.date, 'حذف سلفة / عهدة');
+    if (aerr) return { ok: false, error: aerr };
+  }
+  if (type === 'advanceSettlement') {
+    const adv = byIdLocal(state0.advances, id);
+    if (!adv) return { ok: false, error: 'السلفة مش موجودة' };
+    const settlements = Array.isArray(adv.settlements) ? adv.settlements : [];
+    const removing = data.settlementId
+      ? settlements.filter(s => s.id === data.settlementId) : settlements;
+    if (!removing.length) return { ok: false, error: 'تسوية السلفة دي مش موجودة' };
+    for (const s of removing) {
+      const serr = periodError(s.date, 'إلغاء تسوية سلفة');
+      if (serr) return { ok: false, error: serr };
+    }
+  }
+  if (target && type !== 'advance') {
+    const dateField = type === 'check' ? target.issueDate
+      : type === 'guarantee' ? target.issueDate : target.date;
+    const derr = periodError(dateField, 'حذف / إلغاء حركة');
+    if (derr) return { ok: false, error: derr };
+    if (type === 'recurring') {
+      const posted = (state0.transactions || []).filter(t => !t.cancelled &&
+        t.sourceRef && t.sourceRef.type === 'recurring' && t.sourceRef.id === id);
+      if (posted.length)
+        return { ok: false, error: 'المصروف المتكرر ده اترحّل بسندات — إلغِ سندات الترحيل الأول أو وقّفه بدل حذفه' };
+    }
+  }
+  if (type === 'transaction')
+    return cancelVoucher(id, { reason: data.reason || 'حذف من كل الحركات' });
+  if (type === 'budget') return deleteBudget(id);
+  if (type === 'boqItem') return deleteBoqItem(id);
+  if (type === 'changeOrder') return deleteChangeOrder(id);
+  if (type === 'openingEntry') return deleteOpeningEntry(id);
+  if (type === 'manualEntry') return deleteManualEntry(id);
+  if (type === 'purchaseOrder') return cancelPurchaseOrder({ id });
   let label = 'حركة';
   transaction(() => {
     if (type === 'advanceSettlement') {
       const item = readTable('advances').find(x => x.id === id);
       label = 'تسوية سلفة ' + (item.voucherNo || '');
-      item.settled = 0;
-      item.settledDate = '';
+      item.settlements = data.settlementId
+        ? (item.settlements || []).filter(s => s.id !== data.settlementId)
+        : [];
+      syncAdvanceSettled(item);
       saveItem('advances', item);
       return;
     }
@@ -797,20 +1849,26 @@ function deleteMovement(data) {
     }
     const table = tableByType[type];
     const sqlTable = TABLES[table];
-    const item = (state[table] || []).find(x => x.id === id) || {};
+    const item = (state0[table] || []).find(x => x.id === id) || {};
     label = item.name || item.number || item.voucherNo || item.description ||
       item.purpose || item.checkNo || type;
-    if (type === 'stockMove' && item.billingId)
+    if (type === 'stockMove' && item.billingId) {
+      cleanupAttachmentsFor('billing', item.billingId);
       db.prepare('DELETE FROM billings WHERE id = ?').run(item.billingId);
+    }
     if (type === 'goodsReceipt') {
       db.prepare("DELETE FROM stock_moves WHERE json_extract(data,'$.receiptId') = ?")
         .run(id);
-      if (item.billingId)
+      if (item.billingId) {
+        cleanupAttachmentsFor('billing', item.billingId);
         db.prepare('DELETE FROM billings WHERE id = ?').run(item.billingId);
+      }
     }
+    if (attachmentTypeByType[type])
+      cleanupAttachmentsFor(attachmentTypeByType[type], id);
     db.prepare(`DELETE FROM ${sqlTable} WHERE id = ?`).run(id);
-    if (type === 'boqItem' || type === 'changeOrder') syncProjectValue(item.projectId);
   });
+  flushPendingAttachmentFiles();
   audit(type === 'advanceSettlement' ? 'cancel' : 'delete',
     entityByType[type] || (type === 'advanceSettlement' ? 'advance' : 'transaction'),
     id, label, data.reason ? 'سبب الحذف: ' + data.reason : 'حذف من كل الحركات');
@@ -825,9 +1883,20 @@ function updateRetentionRelease(data) {
   if (!tx || tx.cancelled)
     return { ok: false, error: 'سند الاسترداد ملغي أو مش موجود — سجّل استردادًا جديدًا بدل تعديل الملغي' };
   const perr = periodError(data.date, 'تعديل استرداد احتجاز') ||
-    periodError(existing.date, 'تعديل استرداد احتجاز');
+    periodError(existing.date, 'تعديل استرداد احتجاز') ||
+    periodError(tx.date, 'تعديل استرداد احتجاز');
   if (perr) return { ok: false, error: perr };
-  const state = getState();
+  const state = getStateInternal();
+  const rerr = refError(state, 'parties', data.partyId || existing.partyId,
+      'جهة استرداد الاحتجاز', { required: true,
+        existingId: existing.partyId === data.partyId ? data.partyId : null }) ||
+    refError(state, 'projects', data.projectId || existing.projectId,
+      'مشروع استرداد الاحتجاز', { required: true,
+        existingId: existing.projectId === data.projectId ? data.projectId : null }) ||
+    refError(state, 'accounts', data.accountId || existing.accountId,
+      'حساب استرداد الاحتجاز', { required: true,
+        existingId: existing.accountId === data.accountId ? data.accountId : null });
+  if (rerr) return { ok: false, error: rerr };
   const stateWithout = Object.assign({}, state, {
     retentionReleases: state.retentionReleases.filter(x => x.id !== existing.id),
     transactions: state.transactions.map(x =>
@@ -841,7 +1910,7 @@ function updateRetentionRelease(data) {
   built.release.txId = tx.id;
   built.release.voucherNo = tx.voucherNo;
   transaction(() => {
-    const r = saveVoucher(built.tx, { skipAudit: true });
+    const r = saveVoucher(built.tx, { skipAudit: true, internalSource: true });
     if (r.ok === false) throw new Error(r.error || 'ما اتعدلش الاسترداد');
     saveItem('retention_releases', built.release);
   });
@@ -859,6 +1928,9 @@ function savePurchaseOrder(data) {
   if (data.expectedDate &&
       !Logic.isDateStr(String(data.expectedDate).slice(0, 10)))
     return { ok: false, error: 'تاريخ التوريد المتوقع مش صحيح' };
+  const perr = periodError(data.date, 'تعديل أمر توريد') ||
+    periodError(existing.date, 'تعديل أمر توريد');
+  if (perr) return { ok: false, error: perr };
   const item = Object.assign({}, existing, {
     date: String(data.date).slice(0, 10),
     expectedDate: data.expectedDate ? String(data.expectedDate).slice(0, 10) : null,
@@ -887,7 +1959,10 @@ function addAttachment(data) {
     goodsReceipt:'goods_receipts', purchaseOrder:'purchase_orders' })[data.entityType];
   if (!readTable(table).some(x => x.id === data.entityId))
     return { ok: false, error: 'السجل اللي هترفق عليه الملف مش موجود' };
-  const buf = Buffer.from(String(data.dataBase64 || ''), 'base64');
+  const b64 = String(data.dataBase64 || '').replace(/\s/g, '');
+  if (!b64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4 !== 0)
+    return { ok: false, error: 'الملف وصل تالف أو ناقص — جرّب ترفعه تاني' };
+  const buf = Buffer.from(b64, 'base64');
   const meta = {
     id: crypto.randomUUID(), entityType: data.entityType, entityId: data.entityId,
     name: String(data.name || '').trim(), mime: String(data.mime || '').toLowerCase(),
@@ -898,8 +1973,14 @@ function addAttachment(data) {
   if (Number(data.size) && Number(data.size) !== buf.length)
     return { ok: false, error: 'الملف وصل ناقص — جرّب ترفعه تاني' };
   meta.storedName = meta.id + '.' + Logic.ATTACHMENT_MIMES[meta.mime];
-  fs.writeFileSync(path.join(attachmentsDir(), meta.storedName), buf);
-  saveItem('attachments', meta);
+  const file = safeAttachmentPath(meta.storedName);
+  if (!file) return { ok: false, error: 'اسم تخزين المرفق مش آمن — المرفق ما اتحفظش' };
+  fs.writeFileSync(file, buf);
+  try { saveItem('attachments', meta); }
+  catch (e) {
+    try { fs.unlinkSync(file); } catch (e2) {}
+    throw e;
+  }
   audit('attachment_add', 'attachment', meta.id, attachmentLabel(meta),
     'على ' + (Logic.AUDIT_ENTITY_LABELS[data.entityType] || data.entityType));
   return { ok: true, state: getState(), attachmentId: meta.id };
@@ -907,8 +1988,10 @@ function addAttachment(data) {
 function openAttachment(id) {
   const meta = readTable('attachments').find(x => x.id === id);
   if (!meta) return { ok: false, error: 'المرفق مش موجود' };
-  const file = path.join(attachmentsDir(), path.basename(meta.storedName || ''));
-  if (!meta.storedName || !fs.existsSync(file))
+  if (!attachmentEntityExists(getStateInternal(), meta))
+    return { ok: false, error: 'المرفق ده سجله الأصلي اتحذف — مش هيتفتح ولا هيتصدّر في النسخ الاحتياطية' };
+  const file = meta.storedName ? safeAttachmentPath(meta.storedName) : null;
+  if (!file || !fs.existsSync(file))
     return { ok: false, error: 'ملف المرفق نفسه مش موجود على الجهاز (يمكن النسخة الاحتياطية اللي اترجعت ما كانش فيها الملفات) — ارفعه تاني' };
   return { ok: true, name: meta.name, mime: meta.mime,
     dataBase64: fs.readFileSync(file).toString('base64') };
@@ -916,11 +1999,11 @@ function openAttachment(id) {
 function deleteAttachment(id) {
   const meta = readTable('attachments').find(x => x.id === id);
   if (!meta) return { ok: false, error: 'المرفق مش موجود' };
-  if (meta.storedName) {
-    try { fs.unlinkSync(path.join(attachmentsDir(), path.basename(meta.storedName))); }
-    catch (e) { /* الملف مش موجود أصلًا */ }
-  }
+  const file = meta.storedName ? safeAttachmentPath(meta.storedName) : null;
   db.prepare('DELETE FROM attachments WHERE id = ?').run(id);
+  if (file) {
+    try { fs.unlinkSync(file); } catch (e) { /* الملف مش موجود أصلًا */ }
+  }
   audit('attachment_delete', 'attachment', id, attachmentLabel(meta), '');
   return { ok: true, state: getState() };
 }
@@ -939,6 +2022,8 @@ function closePeriod(data) {
   if (!verifyOpenPasswordIfSet(data.password))
     return { ok: false, error: 'باسورد الفتح غلط — الفترة ما اتقفلتش' };
   const prev = getSetting('closedThrough') || '';
+  if (prev && data.date < prev)
+    return { ok: false, error: 'الفترة مقفلة أصلًا لحد ' + prev + ' — الإقفال ما يرجعش لورا. افتح الفترة الأول بباسورد الفتح لو لازم' };
   setSetting('closedThrough', data.date);
   audit('period_close', 'period', null,
     'إقفال الفترة لحد ' + data.date, prev ? 'كان مقفل لحد ' + prev : '');
@@ -960,7 +2045,7 @@ function saveOpeningEntry(item) {
   item = item || {};
   const existing = item.id
     ? readTable('opening_entries').find(x => x.id === item.id) : null;
-  const err = Logic.validateOpeningEntry(item, getState());
+  const err = Logic.validateOpeningEntry(item, getStateInternal());
   if (err) return { ok: false, error: err };
   const perr = periodError(item.date, 'تسجيل قيد افتتاحي') ||
     (existing ? periodError(existing.date, 'تعديل قيد افتتاحي') : null);
@@ -1000,8 +2085,13 @@ function saveChartAccount(item) {
   const existing = rows.find(x => x.id === item.id) ||
     rows.find(x => String(x.code) === String(item.code || '').trim()) ||
     (item.system ? { code: String(item.code).trim() } : null);
-  const err = Logic.validateChartAccount(getState(), item, existing);
+  const err = Logic.validateChartAccount(getStateInternal(), item, existing);
   if (err) return { ok: false, error: err };
+  if (closedThroughValue() && existing && existing.id &&
+      (String(existing.name || '') !== String(item.name || '').trim() ||
+       String(existing.type || '') !== String(item.type || '') ||
+       (existing.active !== false) !== (item.active !== false)))
+    return { ok: false, error: 'الفترة لحد ' + closedThroughValue() + ' مقفلة — تغيير اسم / نوع / حالة حساب في الدليل هيغيّر تقارير الفترة المقفلة. المحاسب يفتح الفترة الأول لو لازم' };
   const rec = { id: existing ? existing.id : (item.id || crypto.randomUUID()),
     code: String(item.code).trim(), name: String(item.name).trim(),
     type: item.type, parentCode: String(item.parentCode || '').trim(),
@@ -1013,7 +2103,9 @@ function saveChartAccount(item) {
   return { ok: true, state: getState() };
 }
 function deleteChartAccount(code) {
-  const err = Logic.chartAccountDeleteError(getState(), code);
+  if (closedThroughValue())
+    return { ok: false, error: 'الفترة لحد ' + closedThroughValue() + ' مقفلة — حذف حساب من الدليل هيغيّر تقاريرها. المحاسب يفتح الفترة الأول لو لازم' };
+  const err = Logic.chartAccountDeleteError(getStateInternal(), code);
   if (err) return { ok: false, error: err };
   const item = readTable('chart_accounts').find(x => String(x.code) === String(code));
   if (item) db.prepare('DELETE FROM chart_accounts WHERE id = ?').run(item.id);
@@ -1025,7 +2117,7 @@ function saveManualEntry(item) {
   item = item || {};
   const existing = item.id
     ? readTable('manual_entries').find(x => x.id === item.id) : null;
-  const err = Logic.validateManualEntry(item, getState());
+  const err = Logic.validateManualEntry(item, getStateInternal());
   if (err) return { ok: false, error: err };
   const perr = periodError(item.date, existing ? 'تعديل قيد يدوي' : 'تسجيل قيد يدوي') ||
     (existing ? periodError(existing.date, 'تعديل قيد يدوي') : null);
@@ -1109,7 +2201,12 @@ function wipeAll(wipePassword) {
   if (stored && !verifyPassword(wipePassword || '', stored)) {
     return { ok: false, error: 'باسورد المسح غلط، ما اتمسحش حاجة' };
   }
-  const bak = autoBackup('pre-wipe');
+  /* نسخة ما قبل المسح تتشفر بباسورد المسح نفسه لو متعيّن، فلا
+   * تبقى نسخة صريحة كاملة بعد مسح البيانات. من غير باسورد مسح
+   * ترجع النسخة موسومة بتحذير صريح في النتيجة والملف. */
+  const bak = autoBackup('pre-wipe',
+    stored && String(wipePassword || '').length >= 4
+      ? { password: wipePassword } : {});
   if (!bak.ok) return { ok: false, error: bak.error };
   transaction(() => {
     for (const table of Object.values(TABLES)) db.exec(`DELETE FROM ${table}`);
@@ -1117,15 +2214,21 @@ function wipeAll(wipePassword) {
   });
   try {
     const dir = attachmentsDir();
-    for (const f of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir, f));
+    for (const f of fs.readdirSync(dir)) {
+      const file = safeAttachmentPath(f);
+      if (file && fs.statSync(file).isFile()) fs.unlinkSync(file);
+    }
   } catch (e) { /* مجلد المرفقات مش موجود */ }
   setSetting('closedThrough', '');
   setSetting('lastBackupAt', '');
   saveAppUsers([]);
   currentUserId = 'admin';
   audit('wipe', 'data', null, 'مسح كل البيانات',
-    'نسخة أمان قبل المسح: ' + (bak.name || ''));
-  return { ok: true, state: getState(), backupPath: bak.path };
+    'نسخة أمان قبل المسح: ' + (bak.name || '') +
+    (bak.encrypted ? ' (مشفرة بباسورد المسح)' : ' — ' + PLAIN_BACKUP_WARNING));
+  return { ok: true, state: getState(), backupPath: bak.path,
+    backupName: bak.name, encrypted: !!bak.encrypted,
+    warning: bak.warning || (bak.encrypted ? '' : PLAIN_BACKUP_WARNING) };
 }
 
 /* ---------- نسخ أمان تلقائية ---------- */
@@ -1141,12 +2244,22 @@ function backupStamp(d) {
   return x.getFullYear() + p(x.getMonth() + 1) + p(x.getDate()) + '-' +
     p(x.getHours()) + p(x.getMinutes()) + p(x.getSeconds());
 }
-function autoBackup(reason) {
+function autoBackup(reason, opts) {
+  opts = opts || {};
   try {
     const dir = backupsDir();
     const name = 'backup-' + backupStamp() + '-' + (reason || 'manual') + '.json';
     const file = path.join(dir, name);
-    fs.writeFileSync(file, exportBackup().json, 'utf8');
+    const exported = exportBackup(opts);
+    let json = exported.json;
+    let encrypted = false;
+    if (opts.password && String(opts.password).length >= 4) {
+      const enc = encryptBackupJson(json, opts.password);
+      if (!enc.ok) return enc;
+      json = enc.json;
+      encrypted = true;
+    }
+    fs.writeFileSync(file, json, 'utf8');
     setSetting('lastBackupAt', new Date().toISOString());
     const files = fs.readdirSync(dir)
       .filter(f => /^backup-\d{8}-\d{6}-.+\.json$/.test(f))
@@ -1154,7 +2267,9 @@ function autoBackup(reason) {
     while (files.length > BACKUP_KEEP) {
       try { fs.unlinkSync(path.join(dir, files.shift())); } catch (e) { break; }
     }
-    return { ok: true, path: file, name: name };
+    return { ok: true, path: file, name: name, encrypted,
+      warning: encrypted ? '' : PLAIN_BACKUP_WARNING,
+      orphanedAttachments: exported.orphanedAttachments || 0 };
   } catch (err) {
     return { ok: false, error: 'ما قدرتش أعمل نسخة الأمان التلقائية (' + String(err && err.message || err) + '). العملية وقفت عشان بياناتك ما تضيعش.' };
   }
@@ -1164,7 +2279,13 @@ function autoBackup(reason) {
  * المستخدم أو الافتراضي backups/scheduled جنب بيانات البرنامج.
  * بتتعمل عند فتح البرنامج لو مستحقة، وآخر نسخة بتتسجل عشان
  * تنبيه الرئيسية. */
-function runScheduledBackupIfDue(force) {
+function runScheduledBackupIfDue(forceOrOpts) {
+  const opts = forceOrOpts && typeof forceOrOpts === 'object' ? forceOrOpts : {};
+  const force = !!(opts.force || forceOrOpts === true);
+  const user = currentUser();
+  if (force && user && user.role !== 'admin' &&
+      !userCanLocal(user, 'settings', 'export'))
+    return { ok: false, error: permissionErrorLocal(user, 'settings', 'export') };
   const settings = settingsState();
   if (!force && !Logic.scheduledBackupDue(settings, Logic.localDate()))
     return { ok: true, due: false };
@@ -1177,7 +2298,16 @@ function runScheduledBackupIfDue(force) {
     fs.mkdirSync(dir, { recursive: true });
     const name = 'backup-' + backupStamp() + '-scheduled.json';
     const file = path.join(dir, name);
-    fs.writeFileSync(file, exportBackup().json, 'utf8');
+    const exported = exportBackup();
+    let json = exported.json;
+    let encrypted = false;
+    if (opts.password && String(opts.password).length >= 4) {
+      const enc = encryptBackupJson(json, opts.password);
+      if (!enc.ok) return enc;
+      json = enc.json;
+      encrypted = true;
+    }
+    fs.writeFileSync(file, json, 'utf8');
     const keep = Logic.normalizeBackupKeep(schedule.keep);
     const scheduledFiles = fs.readdirSync(dir)
       .filter(f => /^backup-\d{8}-\d{6}-scheduled\.json$/.test(f)).sort();
@@ -1190,8 +2320,15 @@ function runScheduledBackupIfDue(force) {
     setSetting('lastScheduledBackupPath', file);
     setSetting('lastScheduledBackupError', '');
     audit('backup', 'backup', null, 'نسخة احتياطية مجدولة (' +
-      (schedule.mode === 'weekly' ? 'أسبوعية' : 'يومية') + ')', file);
-    return { ok: true, due: true, backupPath: file, backupName: name, state: getState() };
+      (schedule.mode === 'weekly' ? 'أسبوعية' : 'يومية') + ')',
+      file + (encrypted ? ' — مشفرة بباسورد' : ' — ' + PLAIN_BACKUP_WARNING));
+    const canSeeBackup = !user || user.role === 'admin' ||
+      userCanLocal(user, 'settings', 'export');
+    return { ok: true, due: true,
+      backupPath: canSeeBackup ? file : undefined,
+      backupName: canSeeBackup ? name : undefined,
+      encrypted, warning: encrypted ? '' : PLAIN_BACKUP_WARNING,
+      state: getState() };
   } catch (err) {
     const msg = 'ما قدرتش أعمل النسخة المجدولة (' +
       String(err && err.message || err) + ') — راجع مجلد النسخ في الإعدادات';
@@ -1205,24 +2342,50 @@ function runScheduledBackupIfDue(force) {
  * والإعدادات غير الحساسة (إقفال الفترة/الجدولة/أسعار العملات).
  * ما تشملش: باسوردات الفتح/المسح (لا hashes ولا نص) — بعد
  * الاسترجاع باسوردات الجهاز الحالي تفضل زي ما هي. */
-function exportBackup() {
-  const state = getStateInternal();
+function exportBackup(opts) {
+  opts = opts || {};
+  const state = getStateInternal(opts);
   delete state.settings.hasOpenPassword;
   delete state.settings.hasWipePassword;
   delete state.settings.users;
   delete state.settings.currentUser;
-  state.attachments = readTable('attachments').map(a => {
+  delete state.settings.autoBackupWarning;
+  delete state.settings.lastMigrationError;
+  let orphanedAttachments = 0;
+  let missingAttachments = 0;
+  state.attachments = readTable('attachments').filter(a => {
+    if (attachmentEntityExists(state, a)) return true;
+    orphanedAttachments++;
+    return false;
+  }).map(a => {
     const copy = Object.assign({}, a);
-    const file = a.storedName
-      ? path.join(attachmentsDir(), path.basename(a.storedName)) : null;
-    if (file && fs.existsSync(file))
+    delete copy.orphaned;
+    const file = a.storedName ? safeAttachmentPath(a.storedName) : null;
+    copy.storedName = file ? path.basename(file) : null;
+    if (file && fs.existsSync(file)) {
       copy.dataBase64 = fs.readFileSync(file).toString('base64');
-    else copy.missing = true;
+      delete copy.missing;
+    } else {
+      copy.missing = true;
+      missingAttachments++;
+    }
     return copy;
   });
-  return { ok: true, json: JSON.stringify({
-    app: 'construction-erp', version: Logic.BACKUP_VERSION, schema: Logic.BACKUP_VERSION,
-    exportedAt: new Date().toISOString(), state }, null, 2) };
+  const warnings = [PLAIN_BACKUP_WARNING];
+  if (orphanedAttachments)
+    warnings.push('اتستبعد ' + orphanedAttachments +
+      ' مرفق يتيم سجله الأصلي محذوف، عشان النسخة تترجع سليمة');
+  if (missingAttachments)
+    warnings.push(missingAttachments + ' مرفق ملفه مش موجود على الجهاز واتحفظت بياناته بس');
+  return { ok: true, encrypted: false, warning: PLAIN_BACKUP_WARNING,
+    warnings, orphanedAttachments, missingAttachments,
+    json: JSON.stringify({
+      app: 'construction-erp', version: Logic.BACKUP_VERSION,
+      schema: Logic.BACKUP_VERSION, dataSchemaVersion: V26_SCHEMA_VERSION,
+      encrypted: false,
+      security: { encrypted: false, warning: PLAIN_BACKUP_WARNING },
+      warnings,
+      exportedAt: new Date().toISOString(), state }, null, 2) };
 }
 function importBackup(json, password) {
   let parsed;
@@ -1233,6 +2396,12 @@ function importBackup(json, password) {
     try { parsed = JSON.parse(dec.json); }
     catch (e) { return { ok: false, error: 'النسخة المشفرة اتفتحت بس محتواها مش صالح' }; }
   }
+  /* مرفقات يتيمة/غير آمنة في نسخ قديمة تُنظّف قبل التحقق، حتى لا
+   * تفسد استرجاع نسخة سليمة في باقي بياناتها. */
+  const parsedState = parsed && typeof parsed === 'object'
+    ? (parsed.state && typeof parsed.state === 'object' ? parsed.state : parsed) : null;
+  const importWarnings = parsedState && Array.isArray(parsedState.attachments)
+    ? sanitizeImportedAttachments(parsedState) : [];
   // تحقق كامل قبل أي مسح — نفس المدقق المشترك للنسختين (shared/logic.js)
   const check = Logic.validateImportBackup(parsed);
   if (!check.ok) {
@@ -1242,9 +2411,50 @@ function importBackup(json, password) {
   }
   const state = check.state;
   Logic.ensurePartyCodes(state.parties || []); // نسخ v9 والأقدم بلا أكواد: تتولد هنا
-  // نسخة أمان من البيانات الحالية قبل ما تتبدل — لو فشلت العملية تقف
-  const bak = autoBackup('pre-import');
-  if (!bak.ok) return { ok: false, error: bak.error };
+  migrateStateV26(state); // نسخ v25 والأقدم: legacy/baseline/billingId بلا خصم رجعي
+  importWarnings.push(...sanitizeImportedAttachments(state));
+  if (state.settings && typeof state.settings === 'object') {
+    delete state.settings.users;
+    delete state.settings.currentUser;
+    delete state.settings.appUsers;
+    delete state.settings.openPasswordHash;
+    delete state.settings.wipePasswordHash;
+    delete state.settings.hasOpenPassword;
+    delete state.settings.hasWipePassword;
+  }
+  /* تجهيز ملفات المرفقات في مجلد مؤقت داخل attachments قبل لمس
+   * القاعدة: أي فشل هنا يوقف الاسترجاع والبيانات الحالية سليمة،
+   * ولا يُكتب أي ملف خارج مجلد المرفقات. */
+  const stagingDir = path.join(attachmentsDir(),
+    '.restore-' + crypto.randomUUID());
+  const stagedFiles = [];
+  try {
+    fs.mkdirSync(stagingDir, { recursive: true });
+    for (const att of state.attachments || []) {
+      if (!att.dataBase64) continue;
+      const finalFile = safeAttachmentPath(att.storedName);
+      if (!finalFile) throw new Error('اسم تخزين مرفق غير آمن في النسخة');
+      const stagedFile = path.join(stagingDir, path.basename(finalFile));
+      fs.writeFileSync(stagedFile, Buffer.from(att.dataBase64, 'base64'));
+      stagedFiles.push({ stagedFile, finalFile });
+    }
+  } catch (e) {
+    try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch (e2) {}
+    return { ok: false, error: 'ما قدرتش أجهّز ملفات المرفقات للاسترجاع (' +
+      String(e && e.message || e) + ') — ما اتغيرش أي بيانات' };
+  }
+  const oldAttachmentFiles = readTable('attachments')
+    .map(a => a.storedName ? safeAttachmentPath(a.storedName) : null)
+    .filter(Boolean);
+  const previousClosedThrough = closedThroughValue();
+  // نسخة أمان من البيانات الحالية قبل ما تتبدل — لو فشلت العملية تقف.
+  // لو الاسترجاع بباسورد نسخة مشفرة، نسخة الأمان تتشفر بنفسه.
+  const bak = autoBackup('pre-import',
+    password && String(password).length >= 4 ? { password } : {});
+  if (!bak.ok) {
+    try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch (e) {}
+    return { ok: false, error: bak.error };
+  }
   transaction(() => {
     for (const [key, table] of Object.entries(TABLES)) {
       db.exec(`DELETE FROM ${table}`);
@@ -1253,15 +2463,8 @@ function importBackup(json, password) {
           const meta = Object.assign({}, item);
           const data = meta.dataBase64;
           delete meta.dataBase64;
-          if (data) {
-            meta.storedName = meta.id + '.' +
-              (Logic.ATTACHMENT_MIMES[meta.mime] || 'bin');
-            fs.writeFileSync(path.join(attachmentsDir(), meta.storedName),
-              Buffer.from(data, 'base64'));
-            delete meta.missing;
-          } else {
-            meta.missing = true;
-          }
+          if (data) delete meta.missing;
+          else meta.missing = true;
           saveItem(table, meta);
         } else saveItem(table, item);
       }
@@ -1269,9 +2472,12 @@ function importBackup(json, password) {
     db.exec('DELETE FROM journal');
     const journal = state.journal || [];
     if (journal.length) {
+      const seenJournalIds = new Set();
       for (const entry of journal) {
+        if (!entry.id || seenJournalIds.has(entry.id)) entry.id = crypto.randomUUID();
+        seenJournalIds.add(entry.id);
         db.prepare('INSERT INTO journal(id,date,voucher_no,tx_id,data) VALUES(?,?,?,?,?)')
-          .run(entry.id || crypto.randomUUID(), entry.date, entry.voucherNo, entry.txId || null, JSON.stringify(entry));
+          .run(entry.id, entry.date, entry.voucherNo, entry.txId || null, JSON.stringify(entry));
       }
     } else {
       // النسخة من غير قيود محفوظة: نولّد القيود من العمليات بدل بيانات فاضية
@@ -1301,8 +2507,18 @@ function importBackup(json, password) {
       if (st.taxRates) setSetting('taxRates', JSON.stringify(st.taxRates));
       if (st.idleLockMinutes != null) setSetting('idleLockMinutes', String(st.idleLockMinutes));
       setSetting('actorName', st.actorName || '');
-      setSetting('closedThrough', st.closedThrough || '');
-      setSetting('backupSchedule', JSON.stringify(st.backupSchedule || { mode: 'off', folder: '' }));
+      /* الاسترجاع لا يفتح فترة مقفلة حاليًا من وراء المحاسب. */
+      const importedClosed = Logic.isDateStr(String(st.closedThrough || ''))
+        ? st.closedThrough : '';
+      setSetting('closedThrough',
+        [previousClosedThrough, importedClosed].filter(Boolean).sort().pop() || '');
+      const schedule = st.backupSchedule || {};
+      setSetting('backupSchedule', JSON.stringify({
+        mode: Logic.BACKUP_SCHEDULE_MODES.includes(schedule.mode) ? schedule.mode : 'off',
+        folder: String(schedule.folder || ''),
+        keep: Logic.normalizeBackupKeep(schedule.keep)
+      }));
+      setSetting('dataSchemaVersion', String(V26_SCHEMA_VERSION));
       setSetting('fxRates', JSON.stringify(st.fxRates || {}));
       if (st.uiZoom != null) setSetting('uiZoom', String(Logic.normalizeUiZoom(st.uiZoom)));
       if (st.uiFont != null) setSetting('uiFont', Logic.normalizeUiFont(st.uiFont));
@@ -1314,9 +2530,31 @@ function importBackup(json, password) {
       setSetting('lastScheduledBackupError', st.lastScheduledBackupError || '');
     }
   });
+  /* نقل ملفات المرفقات بعد نجاح معاملة القاعدة، ثم تنظيف ملفات
+   * النسخة السابقة التي لم تعد موجودة في البيانات المسترجعة. */
+  const finalFiles = new Set();
+  for (const f of stagedFiles) {
+    try { fs.renameSync(f.stagedFile, f.finalFile); finalFiles.add(f.finalFile); }
+    catch (e) {
+      importWarnings.push('ملف مرفق ما اتنقلش لمكانه النهائي — بياناته محفوظة وملفه في مجلد مؤقت');
+    }
+  }
+  try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch (e) {}
+  for (const file of oldAttachmentFiles) {
+    if (finalFiles.has(file)) continue;
+    try { fs.unlinkSync(file); } catch (e) {}
+  }
+  if (previousClosedThrough &&
+      (!state.settings || String(state.settings.closedThrough || '') < previousClosedThrough))
+    importWarnings.push('الفترة المقفلة الحالية لحد ' + previousClosedThrough +
+      ' فضلت مقفلة بعد الاسترجاع — افتحها بباسورد الفتح لو لازم');
   audit('import', 'backup', null, 'استرجاع نسخة احتياطية',
-    'نسخة أمان قبل الاسترجاع: ' + (bak.name || ''));
-  return { ok: true, state: getState(), backupPath: bak.path };
+    'نسخة أمان قبل الاسترجاع: ' + (bak.name || '') +
+    (bak.encrypted ? ' (مشفرة)' : ' — ' + PLAIN_BACKUP_WARNING) +
+    (importWarnings.length ? ' — ' + importWarnings.join('؛ ') : ''));
+  return { ok: true, state: getState(), backupPath: bak.path,
+    backupName: bak.name, encrypted: !!bak.encrypted,
+    warning: bak.warning || '', warnings: importWarnings };
 }
 
 /* ---------- بيانات تجريبية مصرية ---------- */
@@ -1359,22 +2597,22 @@ function seedDemoInner() {
     }
   }
   const billings = [
-    { id: id(), kind: 'client_cert', partyId: parties[0].id, projectId: projects[0].id, number: 'مستخلص-1', date: '2026-10-01', dueDate: '2026-10-31', gross: 2400000, retention: 120000, taxWithheld: 24000, vat: 0, net: 2256000, paid: 2227500, status: 'approved', description: 'مستخلص أعمال خرسانات ومباني' },
-    { id: id(), kind: 'supplier_invoice', partyId: parties[2].id, projectId: projects[0].id, number: 'فاتورة-118', date: '2026-11-05', dueDate: '2026-12-05', gross: 480000, retention: 0, taxWithheld: 4800, vat: 0, net: 475200, paid: 200000, status: 'approved', description: 'توريد أسمنت' },
-    { id: id(), kind: 'contractor_cert', partyId: parties[4].id, projectId: projects[0].id, number: 'مستخلص مقاول-3', date: '2026-11-20', dueDate: '2026-12-10', gross: 650000, retention: 32500, taxWithheld: 6500, vat: 0, net: 611000, paid: 505200, status: 'approved', description: 'أعمال خرسانات الدور الثالث' }
+    { id: id(), kind: 'client_cert', partyId: parties[0].id, projectId: projects[0].id, number: 'مستخلص-1', date: '2026-10-01', dueDate: '2026-10-31', gross: 2400000, retention: 120000, taxWithheld: 24000, vat: 0, net: 2256000, paid: 2227500, legacyPaidBaseline: 0, paidBaseline: 0, status: 'approved', description: 'مستخلص أعمال خرسانات ومباني' },
+    { id: id(), kind: 'supplier_invoice', partyId: parties[2].id, projectId: projects[0].id, number: 'فاتورة-118', date: '2026-11-05', dueDate: '2026-12-05', gross: 480000, retention: 0, taxWithheld: 4800, vat: 0, net: 475200, paid: 200000, legacyPaidBaseline: 0, paidBaseline: 0, status: 'approved', description: 'توريد أسمنت' },
+    { id: id(), kind: 'contractor_cert', partyId: parties[4].id, projectId: projects[0].id, number: 'مستخلص مقاول-3', date: '2026-11-20', dueDate: '2026-12-10', gross: 650000, retention: 32500, taxWithheld: 6500, vat: 0, net: 611000, paid: 505200, legacyPaidBaseline: 0, paidBaseline: 0, status: 'approved', description: 'أعمال خرسانات الدور الثالث' }
   ];
   const txs = [
     { kind: 'receipt', date: '2026-10-15', description: 'دفعة من مستخلص عمارة التجمع', responsible: 'المدير المالي',
       lines: [{ accountId: accounts[1].id, method: 'bank_transfer', amount: 2000000, ref: '' },
               { accountId: accounts[0].id, method: 'cash', amount: 227500, ref: '' }],
-      allocations: [{ partyId: parties[0].id, projectId: projects[0].id, category: 'مستخلصات', amount: 2227500 }] },
+      allocations: [{ partyId: parties[0].id, projectId: projects[0].id, billingId: billings[0].id, category: 'مستخلصات', amount: 2227500 }] },
     { kind: 'payment', date: '2026-11-10', description: 'دفعة لمصنع الأسمنت', responsible: 'أمين الخزينة',
       lines: [{ accountId: accounts[1].id, method: 'bank_transfer', amount: 200000, ref: '' }],
-      allocations: [{ partyId: parties[2].id, projectId: projects[0].id, category: 'مواد', amount: 200000 }] },
+      allocations: [{ partyId: parties[2].id, projectId: projects[0].id, billingId: billings[1].id, category: 'مواد', amount: 200000 }] },
     { kind: 'payment', date: '2026-11-25', description: 'دفعة مقاول الخرسانات', responsible: 'م. أحمد سامي',
       lines: [{ accountId: accounts[0].id, method: 'cash', amount: 300000, ref: '' },
               { accountId: accounts[3].id, method: 'instapay', amount: 205200, ref: '' }],
-      allocations: [{ partyId: parties[4].id, projectId: projects[0].id, category: 'مقاولو باطن', amount: 505200 }] },
+      allocations: [{ partyId: parties[4].id, projectId: projects[0].id, billingId: billings[2].id, category: 'مقاولو باطن', amount: 505200 }] },
     { kind: 'payment', date: '2026-12-01', description: 'أجور عمال أسبوعية', responsible: 'م. أحمد سامي',
       lines: [{ accountId: accounts[0].id, method: 'cash', amount: 145000, ref: '' }],
       allocations: [{ partyId: null, projectId: projects[0].id, category: 'أجور', amount: 145000 }] },
@@ -1391,11 +2629,11 @@ function seedDemoInner() {
     projects.forEach(p => saveItem('projects', p));
     budgets.forEach(b => saveItem('budgets', b));
     billings.forEach(b => saveItem('billings', b));
-    saveItem('checks', { id: id(), direction: 'in', checkNo: 'CHK-501', bankName: 'بنك مصر', partyId: parties[0].id, projectId: projects[0].id, amount: 28500, issueDate: '2026-12-01', dueDate: '2026-12-28', status: 'under_collection', accountId: accounts[1].id });
-    saveItem('advances', { id: id(), voucherNo: 'عهدة-0001', partyId: parties[4].id, projectId: projects[0].id, amount: 100000, date: '2026-11-01', purpose: 'سلفة أعمال خرسانات', settled: 60000, settledDate: '2026-11-20', dueDate: '2026-12-20' });
-    saveItem('advances', { id: id(), voucherNo: 'عهدة-0002', partyId: parties[6].id, projectId: projects[0].id, amount: 30000, date: '2026-12-02', purpose: 'عهدة مشتريات موقع', settled: 12000, settledDate: '2026-12-09', dueDate: '2026-12-25' });
-    saveItem('advances', { id: id(), voucherNo: 'عهدة-0003', partyId: parties[7].id, projectId: projects[1].id, amount: 8000, date: '2026-12-06', purpose: 'سلفة على المرتب', settled: 0, dueDate: '2027-01-05' });
-    saveItem('checks', { id: id(), direction: 'out', checkNo: 'CHK-902', bankName: 'بنك مصر', partyId: parties[2].id, projectId: projects[0].id, amount: 180000, issueDate: '2026-12-05', dueDate: '2026-12-22', status: 'pending', accountId: accounts[1].id });
+    saveItem('checks', { id: id(), direction: 'in', checkNo: 'CHK-501', bankName: 'بنك مصر', partyId: parties[0].id, projectId: projects[0].id, amount: 28500, issueDate: '2026-12-01', dueDate: '2026-12-28', status: 'under_collection', accountId: accounts[1].id, billingId: null });
+    saveItem('advances', { id: id(), voucherNo: 'عهدة-0001', partyId: parties[4].id, projectId: projects[0].id, amount: 100000, date: '2026-11-01', purpose: 'سلفة أعمال خرسانات', settled: 60000, settledDate: '2026-11-20', dueDate: '2026-12-20', accountId: null, paymentMethod: '', method: null, legacyAdvance: true, cashPosted: false, settlements: [{ id: 'seed-advance-1-legacy', type: 'expense', kind: 'expense', legacy: true, legacySettlement: true, amount: 60000, date: '2026-11-20', accountId: null, projectId: projects[0].id, category: 'تسوية سابقة', notes: '' }] });
+    saveItem('advances', { id: id(), voucherNo: 'عهدة-0002', partyId: parties[6].id, projectId: projects[0].id, amount: 30000, date: '2026-12-02', purpose: 'عهدة مشتريات موقع', settled: 12000, settledDate: '2026-12-09', dueDate: '2026-12-25', accountId: null, paymentMethod: '', method: null, legacyAdvance: true, cashPosted: false, settlements: [{ id: 'seed-advance-2-legacy', type: 'expense', kind: 'expense', legacy: true, legacySettlement: true, amount: 12000, date: '2026-12-09', accountId: null, projectId: projects[0].id, category: 'تسوية سابقة', notes: '' }] });
+    saveItem('advances', { id: id(), voucherNo: 'عهدة-0003', partyId: parties[7].id, projectId: projects[1].id, amount: 8000, date: '2026-12-06', purpose: 'سلفة على المرتب', settled: 0, dueDate: '2027-01-05', accountId: null, paymentMethod: '', method: null, legacyAdvance: true, cashPosted: false, settlements: [] });
+    saveItem('checks', { id: id(), direction: 'out', checkNo: 'CHK-902', bankName: 'بنك مصر', partyId: parties[2].id, projectId: projects[0].id, amount: 180000, issueDate: '2026-12-05', dueDate: '2026-12-22', status: 'pending', accountId: accounts[1].id, billingId: null });
     saveItem('labor', { id: id(), projectId: projects[0].id, date: '2026-12-17', workers: 25, dailyWage: 400, advances: 1000, notes: 'أعمال حدادة ونجارة' });
     saveItem('guarantees', { id: id(), kind: 'نهائي', projectId: projects[0].id, bankName: 'بنك مصر', amount: 425000, cover: 106250, commission: 8500, expiryDate: '2027-07-31' });
     saveItem('guarantees', { id: id(), kind: 'ابتدائي', projectId: projects[2].id, bankName: 'البنك التجاري الدولي', amount: 130000, cover: 32500, commission: 2600, expiryDate: '2027-01-10' });
@@ -1443,6 +2681,7 @@ function actionRecordExists(action, data) {
   try { return readTable(table).some(x => x.id === id); } catch (e) { return false; }
 }
 function permissionGuard(action, data) {
+  data = data || {};
   if (action === 'getState' || action === 'login' || action === 'logout') return null;
   const user = currentUser();
   if (!user) {
@@ -1451,35 +2690,144 @@ function permissionGuard(action, data) {
     return 'لازم تسجل دخول الأول';
   }
   if (user.role === 'admin') return null;
+  const exists = actionRecordExists(action, data);
+  const op = exists ? 'edit' : 'create';
   if (action === 'saveSettings') {
-    const keys = Object.keys((data && data.settings) || {});
+    const keys = Object.keys(data.settings || {});
     const personal = ['uiZoom', 'uiFont', 'uiLang'];
     if (keys.length && keys.every(k => personal.includes(k))) return null;
+    const err = permissionErrorLocal(user, 'settings', 'edit');
+    if (err) return err;
+    if (data.settings && data.settings.backupSchedule) {
+      const before = settingsState().backupSchedule || {};
+      if (JSON.stringify(data.settings.backupSchedule) !== JSON.stringify(before))
+        return 'العملية دي للمدير الرئيسي بس';
+    }
+    return null;
   }
-  if (action === 'runScheduledBackup') return null;
-  if (action === 'openAttachment' || action === 'deleteAttachment') {
-    const meta = readTable('attachments').find(x => x.id === (data && data.id));
-    if (meta) {
-      data.entityType = meta.entityType;
-      if (meta.entityType === 'party') {
-        const party = readTable('parties').find(x => x.id === meta.entityId);
-        data.entityKind = party && party.kind;
-      }
-      if (action === 'openAttachment')
-        return Logic.permissionError(user,
-          Logic.attachmentSection(meta.entityType, data.entityKind), 'view');
+  if (action === 'runScheduledBackup') {
+    /* الاستحقاق التلقائي عند الفتح نظامي، لكن الفرض اليدوي نسخة
+     * كاملة من البيانات ويحتاج صلاحية تصدير الإعدادات. */
+    return data.force ? 'العملية دي للمدير الرئيسي بس' : null;
+  }
+  if (['exportBackup', 'exportEncryptedBackup', 'manualBackup',
+       'chooseBackupFolder'].includes(action))
+    return 'العملية دي للمدير الرئيسي بس';
+  if (action === 'recordExport' || action === 'recordPrint') {
+    const entitySection = { transaction: 'vouchers', billing: 'billings',
+      project: 'projects', party: 'clients', account: 'accounts',
+      check: 'checks', advance: 'advances', guarantee: 'guarantees',
+      labor: 'labor', recurring: 'recurring', material: 'warehouse',
+      stockMove: 'warehouse', purchaseRequest: 'purchasing',
+      quotation: 'purchasing', purchaseOrder: 'purchasing',
+      goodsReceipt: 'purchasing', budget: 'projects', boqItem: 'projects',
+      changeOrder: 'projects', retentionRelease: 'guarantees',
+      openingEntry: 'accountant', manualEntry: 'accountant',
+      chartAccount: 'accountant', cashCount: 'treasury' };
+    let section = String(data.section || '');
+    if (data.entityType === 'transaction' && data.entityId) {
+      const tx = readTable('transactions').find(x => x.id === data.entityId);
+      if (tx && (tx.kind === 'owner_in' || tx.kind === 'owner_out')) section = 'owner';
+    }
+    if (!section) section = entitySection[data.entityType] || '';
+    const known = (Logic.PERMISSION_SECTIONS || []).map(x => x.id);
+    if (!known.includes(section))
+      return 'صلاحيتك لا تسمح بـ«' + (action === 'recordExport' ? 'تصدير' : 'طباعة') +
+        '» من غير قسم معروف — اطلب من المدير يفعّلها لك من الإعدادات';
+    return permissionErrorLocal(user, section,
+      action === 'recordExport' ? 'export' : 'print');
+  }
+  if (action === 'openAttachment' || action === 'deleteAttachment' ||
+      action === 'addAttachment') {
+    let entityType = data.entityType;
+    let entityId = data.entityId;
+    if (action !== 'addAttachment') {
+      const meta = readTable('attachments').find(x => x.id === data.id);
+      if (!meta) return null; /* الدالة نفسها ترجع «مش موجود» بلا تسريب */
+      entityType = meta.entityType;
+      entityId = meta.entityId;
+      data.entityType = entityType;
+    }
+    let entityKind = data.entityKind;
+    if (entityType === 'party') {
+      const party = readTable('parties').find(x => x.id === entityId);
+      entityKind = party && party.kind;
+      data.entityKind = entityKind;
+    }
+    const section = typeof Logic.attachmentSection === 'function'
+      ? Logic.attachmentSection(entityType, entityKind) : 'reports';
+    return permissionErrorLocal(user, section,
+      action === 'openAttachment' ? 'view'
+        : action === 'deleteAttachment' ? 'delete' : 'create');
+  }
+  if (action === 'archiveItem' || action === 'deleteItem') {
+    let section = typeof Logic.tablePermissionSection === 'function'
+      ? Logic.tablePermissionSection(data.table) : 'settings';
+    if (data.table === 'parties') {
+      const party = readTable('parties').find(x => x.id === data.id);
+      if (party) section = partySectionOf(party.kind);
+    }
+    return permissionErrorLocal(user, section,
+      action === 'archiveItem' ? 'edit' : 'delete');
+  }
+  /* فلوس صاحب الشركة قسم مستقل: لا تكفي صلاحية السندات العامة. */
+  const txKind = (data.tx && data.tx.kind) || null;
+  const existingTx = (action === 'saveVoucher' || action === 'saveTransfer') &&
+      data.tx && data.tx.id
+    ? readTable('transactions').find(x => x.id === data.tx.id)
+    : action === 'cancelVoucher'
+      ? readTable('transactions').find(x => x.id === data.id) : null;
+  if ((txKind === 'owner_in' || txKind === 'owner_out' ||
+       (existingTx && (existingTx.kind === 'owner_in' ||
+         existingTx.kind === 'owner_out'))) &&
+      ['saveVoucher', 'saveTransfer', 'cancelVoucher'].includes(action)) {
+    return permissionErrorLocal(user, 'owner',
+      action === 'cancelVoucher' ? 'delete' : op);
+  }
+  if (action === 'saveParty' && data.item && data.item.id) {
+    const existingParty = readTable('parties').find(x => x.id === data.item.id);
+    if (existingParty && existingParty.kind !== data.item.kind) {
+      return permissionErrorLocal(user, partySectionOf(existingParty.kind), 'edit') ||
+        permissionErrorLocal(user, partySectionOf(data.item.kind), 'edit');
     }
   }
-  if (action === 'addAttachment' && data && data.entityType === 'party' &&
-      !data.entityKind) {
-    const party = readTable('parties').find(x => x.id === data.entityId);
-    data.entityKind = party && party.kind;
+  if (action === 'saveBilling' && data.item &&
+      ['approved', 'paid'].includes(data.item.status)) {
+    const existingBilling = data.item.id
+      ? readTable('billings').find(x => x.id === data.item.id) : null;
+    if (!existingBilling || existingBilling.status !== data.item.status) {
+      const err = permissionErrorLocal(user, 'billings', 'approve');
+      if (err) return err;
+    }
   }
-  const req = Logic.actionPermissions(action, data, actionRecordExists(action, data));
-  if (!req) return null;
+  const req = typeof Logic.actionPermissions === 'function'
+    ? Logic.actionPermissions(action, data, exists) : null;
+  if (!req) {
+    const knownActions = ['saveVoucher', 'saveTransfer', 'cancelVoucher',
+      'deleteMovement', 'updateRetentionRelease', 'savePurchaseOrder',
+      'saveAccount', 'saveParty', 'saveProject', 'saveBilling', 'saveBoqItem',
+      'deleteBoqItem', 'saveChangeOrder', 'deleteChangeOrder',
+      'releaseRetention', 'saveMaterial', 'saveStockMove',
+      'savePurchaseRequest', 'purchaseRequestStatus', 'saveQuotation',
+      'selectQuotation', 'createPurchaseOrder', 'cancelPurchaseOrder',
+      'saveGoodsReceipt', 'saveCheck', 'checkStatus', 'saveAdvance',
+      'saveBudget', 'deleteBudget', 'saveGuarantee', 'saveRecurring',
+      'saveLabor', 'saveCashCount', 'saveSettings', 'archiveItem',
+      'deleteItem', 'postCheck', 'postLabor', 'postRecurring',
+      'addAttachment', 'openAttachment', 'deleteAttachment', 'closePeriod',
+      'openPeriod', 'saveOpeningEntry', 'deleteOpeningEntry',
+      'saveChartAccount', 'deleteChartAccount', 'saveManualEntry',
+      'deleteManualEntry', 'runScheduledBackup', 'wipeAll', 'exportBackup',
+      'exportEncryptedBackup', 'importBackup', 'importParties',
+      'importBudgets', 'importChartAccounts', 'recordPrint', 'recordExport',
+      'manualBackup', 'seedDemo', 'saveUser', 'deleteUser', 'setupPasswords',
+      'changePasswords', 'chooseBackupFolder'];
+    return knownActions.includes(action) ? null
+      : 'العملية دي مش معروفة أو مش مسموحة لصلاحيتك';
+  }
   if (req.adminOnly) return 'العملية دي للمدير الرئيسي بس';
-  for (const [section, op] of req) {
-    const err = Logic.permissionError(user, section, op);
+  for (const [section, operation] of req) {
+    const err = permissionErrorLocal(user, section, operation);
     if (err) return err;
   }
   return null;
@@ -1546,6 +2894,17 @@ function importParties(data) {
     return { ok: true, state: getState(), report: plan, imported: 0,
       backupName: '', message: 'مفيش صفوف جديدة اتحفظت — راجع المعاينة والأخطاء والتكرار' };
   }
+  if (closedThroughValue()) {
+    const partiesBefore = readTable('parties');
+    const retro = items.some(item => {
+      const existing = partiesBefore.find(x => x.id === item.id);
+      return existing
+        ? money2(existing.openingBalance) !== money2(item.openingBalance)
+        : money2(item.openingBalance) !== 0;
+    });
+    if (retro) return { ok: false, error: 'في فترة مقفلة لحد ' + closedThroughValue() +
+      ' — الاستيراد ده بيغيّر رصيد أول مدة بأثر رجعي. افتح الفترة الأول أو استورد من غير أرصدة أول مدة' };
+  }
   const bak = autoBackup('pre-party-import');
   if (!bak.ok) return bak;
   transaction(() => {
@@ -1566,7 +2925,8 @@ function importParties(data) {
       ' — نسخة أمان قبل الاستيراد: ' + (bak.name || ''));
   });
   return { ok: true, state: getState(), report: plan,
-    imported: items.length, backupPath: bak.path, backupName: bak.name };
+    imported: items.length, backupPath: bak.path, backupName: bak.name,
+    encrypted: !!bak.encrypted, warning: bak.warning || '' };
 }
 
 function importBudgets(data) {
@@ -1582,11 +2942,26 @@ function importBudgets(data) {
   const items = plan.itemsToSave || [];
   if (!items.length) return { ok:true, state:getState(), report:plan, imported:0,
     backupName:'', message:'مفيش صفوف جديدة اتحفظت — راجع المعاينة والأخطاء والتكرار' };
+  {
+    const stateNow = getStateInternal();
+    const budgetsBefore = readTable('budgets');
+    const retro = items.some(item => {
+      const existing = budgetsBefore.find(x => x.id === item.id);
+      const changed = !existing ||
+        money2(existing.planned) !== money2(item.planned) ||
+        existing.projectId !== item.projectId ||
+        existing.category !== item.category;
+      return changed && (projectHasClosedActivity(stateNow, item.projectId) ||
+        (existing && projectHasClosedActivity(stateNow, existing.projectId)));
+    });
+    if (retro) return { ok:false, error:'في فترة مقفلة ونشاط مشروع جواها — ' +
+      'استيراد الخطة ده بيغيّر أرقام بأثر رجعي. افتح الفترة الأول' };
+  }
   const bak = autoBackup('pre-budget-import');
   if (!bak.ok) return bak;
   transaction(() => {
     for (const item of items) {
-      const err = Logic.validateBudgetItem(getState(), item);
+      const err = Logic.validateBudgetItem(getStateInternal(), item);
       if (err) throw new Error(err);
       saveItem('budgets', item);
     }
@@ -1597,7 +2972,8 @@ function importBudgets(data) {
       (sum.skipped||0)+'، أخطاء '+(sum.errors||0)+' — نسخة أمان: '+(bak.name||''));
   });
   return { ok:true, state:getState(), report:plan, imported:items.length,
-    backupPath:bak.path, backupName:bak.name };
+    backupPath:bak.path, backupName:bak.name,
+    encrypted:!!bak.encrypted, warning:bak.warning || '' };
 }
 function importChartAccounts(data) {
   data = data || {};
@@ -1612,6 +2988,16 @@ function importChartAccounts(data) {
   const items = plan.itemsToSave || [];
   if (!items.length) return { ok:true, state:getState(), report:plan, imported:0,
     backupName:'', message:'مفيش صفوف جديدة اتحفظت — راجع المعاينة والأخطاء والتكرار' };
+  if (closedThroughValue()) {
+    const chartBefore = readTable('chart_accounts');
+    const retro = items.some(raw => {
+      const existing = chartBefore.find(x => x.code === String(raw.code));
+      return existing && (existing.name !== raw.name || existing.type !== raw.type ||
+        (existing.active !== false) !== (raw.active !== false));
+    });
+    if (retro) return { ok:false, error:'في فترة مقفلة لحد ' + closedThroughValue() +
+      ' — الاستيراد ده بيعدّل حسابات دليل موجودة بأثر رجعي. افتح الفترة الأول' };
+  }
   const bak = autoBackup('pre-chart-import');
   if (!bak.ok) return bak;
   transaction(() => {
@@ -1628,7 +3014,8 @@ function importChartAccounts(data) {
       (sum.skipped||0)+'، أخطاء '+(sum.errors||0)+' — نسخة أمان: '+(bak.name||''));
   });
   return { ok:true, state:getState(), report:plan, imported:items.length,
-    backupPath:bak.path, backupName:bak.name };
+    backupPath:bak.path, backupName:bak.name,
+    encrypted:!!bak.encrypted, warning:bak.warning || '' };
 }
 function recordPrint(data) {
   data = data || {};
@@ -1711,32 +3098,92 @@ function handle(action, data) {
        * بنكًا ومش بيظهر خزينة كاش */
       const accItem = Logic.normalizeAccount(data.item || {}, data.placeHint);
       if (!String(accItem.name || '').trim()) return { ok: false, error: 'اكتب اسم الحساب' };
+      const existingAcc = readTable('accounts').find(x => x.id === accItem.id);
+      if (existingAcc) {
+        accItem.id = existingAcc.id;
+        if (accItem.archived === undefined) accItem.archived = existingAcc.archived;
+      }
+      accItem.openingBalance = Number(accItem.openingBalance || 0);
+      if (!Number.isFinite(accItem.openingBalance))
+        return { ok: false, error: 'رصيد أول مدة للحساب لازم يكون رقم صحيح' };
+      if (closedThroughValue() &&
+          money2(existingAcc && existingAcc.openingBalance) !==
+            money2(accItem.openingBalance))
+        return { ok: false, error: 'في فترة مقفلة لحد ' + closedThroughValue() +
+          ' — رصيد أول مدة ما يتغيرش بأثر رجعي. افتح الفترة الأول' };
+      if (!['cash', 'bank', 'wallet', 'instapay'].includes(accItem.place || accItem.type) &&
+          !['cash', 'bank'].includes(accItem.type))
+        return { ok: false, error: 'مكان الحساب مش معروف — اختار خزينة أو بنك أو محفظة أو InstaPay' };
       auditSave('accounts', 'account', accItem,
         accItem.name + ' (' + Logic.currencyLabel(Logic.currencyCodeOf(accItem)) + ')');
       break;
     }
     case 'saveParty': {
-      const item = data.item || {};
-      Logic.mergeProtectedFields(readTable('parties').find(x => x.id === item.id), item);
+      const item = Object.assign({}, data.item || {});
+      const existingParty = readTable('parties').find(x => x.id === item.id);
+      Logic.mergeProtectedFields(existingParty, item);
       if (!String(item.name || '').trim()) return { ok: false, error: 'اكتب الاسم الأول' };
+      if (!['client', 'supplier', 'contractor', 'employee', 'worker', 'other']
+          .includes(item.kind))
+        return { ok: false, error: 'نوع الجهة مش معروف' };
+      item.openingBalance = Number(item.openingBalance || 0);
+      if (!Number.isFinite(item.openingBalance))
+        return { ok: false, error: 'رصيد أول مدة للجهة لازم يكون رقم صحيح' };
+      if (closedThroughValue() &&
+          money2(existingParty && existingParty.openingBalance) !==
+            money2(item.openingBalance))
+        return { ok: false, error: 'في فترة مقفلة لحد ' + closedThroughValue() +
+          ' — رصيد أول مدة ما يتغيرش بأثر رجعي. افتح الفترة الأول' };
+      if (existingParty && item.archived === undefined)
+        item.archived = existingParty.archived;
       Logic.assignPartyCode(readTable('parties'), item); // كود ثابت فريد (EMP-0001…)
       auditSave('parties', 'party', item, (item.code ? item.code + ' — ' : '') + item.name);
       break;
     }
     case 'saveProject': {
-      const item = data.item || {};
-      Logic.mergeProtectedFields(readTable('projects').find(x => x.id === item.id), item);
+      const item = Object.assign({}, data.item || {});
+      const existingProject = readTable('projects').find(x => x.id === item.id);
+      Logic.mergeProtectedFields(existingProject, item);
+      if (!String(item.name || '').trim())
+        return { ok: false, error: 'اكتب اسم المشروع' };
       const rp = Number(item.retentionPct || 0);
       if (!Number.isFinite(rp) || rp < 0 || rp > 100)
         return { ok: false, error: 'نسبة احتجاز المشروع لازم تكون بين صفر و100%' };
       item.retentionPct = rp;
+      item.contractValue = Number(item.contractValue || 0);
+      if (!Number.isFinite(item.contractValue) || item.contractValue < 0)
+        return { ok: false, error: 'قيمة تعاقد المشروع لازم تكون رقمًا صفرًا أو أكبر' };
+      for (const d of [item.startDate, item.endDate])
+        if (d && !Logic.isDateStr(d))
+          return { ok: false, error: 'تاريخ المشروع مش صحيح' };
+      if (item.clientId) {
+        const clientErr = refError(getStateInternal(), 'parties', item.clientId,
+          'عميل المشروع', { existingId: existingProject && existingProject.clientId });
+        if (clientErr) return { ok: false, error: clientErr };
+      }
+      if (existingProject && projectHasClosedActivity(getStateInternal(), item.id)) {
+        const hasBoq = readTable('boq_items').some(x => x.projectId === item.id);
+        if ((!hasBoq && money2(existingProject.contractValue) !== money2(item.contractValue)) ||
+            money2(existingProject.retentionPct) !== money2(item.retentionPct) ||
+            (existingProject.clientId || null) !== (item.clientId || null) ||
+            (existingProject.startDate || '') !== (item.startDate || ''))
+          return { ok: false, error: 'المشروع ده له نشاط في فترة مقفلة — قيمة التعاقد والاحتجاز والعميل وتاريخ البداية ما يتغيروش بأثر رجعي. افتح الفترة الأول' };
+      }
+      if (existingProject && item.archived === undefined)
+        item.archived = existingProject.archived;
       auditSave('projects', 'project', item, item.name);
       syncProjectValue(item.id); // المقايسة هي اللي تحدد القيمة لو موجودة
       break;
     }
     case 'saveBilling': {
-      const raw = data.item || {};
-      Logic.mergeProtectedFields(readTable('billings').find(x => x.id === raw.id), raw);
+      const raw = Object.assign({}, data.item || {});
+      const existingBeforeMerge = readTable('billings').find(x => x.id === raw.id);
+      Logic.mergeProtectedFields(existingBeforeMerge, raw);
+      /* paid مشتقة: العميل لا يفرضها ولا يفرض baseline جديدًا. */
+      raw.legacyPaidBaseline = existingBeforeMerge
+        ? billingBaselineOf(existingBeforeMerge) : 0;
+      raw.paidBaseline = raw.legacyPaidBaseline;
+      delete raw.paid;
       // الحساب والتحقق في المنطق المشترك: بنود منفذة/نسبة إنجاز/
       // احتجاز وخصومات باطن — ومنع تجاوز كمية المقايسة بلا أمر معتمد
       const existingBil = readTable('billings').find(x => x.id === raw.id);
@@ -1746,8 +3193,16 @@ function handle(action, data) {
       const bperr = periodError(raw.date, existingBil ? 'تعديل مستخلص' : 'تسجيل مستخلص') ||
         (existingBil ? periodError(existingBil.date, 'تعديل مستخلص') : null);
       if (bperr) return { ok: false, error: bperr };
-      const prepared = Logic.prepareBilling(getState(), raw);
+      const prepared = Logic.prepareBilling(getStateInternal(), raw);
       if (prepared.error) return { ok: false, error: prepared.error };
+      const billingRefErr = validateBillingRefs(prepared.item,
+        getStateInternal(), existingBil);
+      if (billingRefErr) return { ok: false, error: billingRefErr };
+      prepared.item.legacyPaidBaseline = raw.legacyPaidBaseline;
+      prepared.item.paidBaseline = raw.legacyPaidBaseline;
+      prepared.item.paid = billingPaidTotal(getStateInternal(), prepared.item);
+      if (prepared.item.status !== 'rejected')
+        prepared.item.status = Logic.billingStatusOf(getStateInternal(), prepared.item);
       auditSave('billings', 'billing', prepared.item,
         (prepared.item.number || 'مستخلص') + ' — صافي ' +
         Logic.fmt(prepared.item.net) + ' جنيه');
@@ -1768,13 +3223,23 @@ function handle(action, data) {
     case 'cancelPurchaseOrder': return cancelPurchaseOrder(data);
     case 'saveGoodsReceipt': return saveGoodsReceipt(data.item);
     case 'saveCheck': {
-      const item = data.item || {};
+      const item = Object.assign({}, data.item || {});
       const existing = readTable('checks').find(x => x.id === item.id);
       Logic.mergeProtectedFields(existing, item);
-      const perr = Logic.postedEditError(getState(), 'checks', existing, item);
+      if (existing) {
+        item.statusHistory = existing.statusHistory || [];
+        item.postedTxId = existing.postedTxId || null;
+        item.postedDate = existing.postedDate || null;
+        if (item.status === undefined) item.status = existing.status;
+      }
+      item.billingId = item.billingId || null;
+      const perr = Logic.postedEditError(getStateInternal(), 'checks', existing, item);
       if (perr) return { ok: false, error: perr };
-      const cperr = periodError(item.issueDate, existing ? 'تعديل شيك' : 'تسجيل شيك');
+      const cperr = periodError(item.issueDate || item.date, existing ? 'تعديل شيك' : 'تسجيل شيك') ||
+        (existing ? periodError(existing.issueDate || existing.date, 'تعديل شيك') : null);
       if (cperr) return { ok: false, error: cperr };
+      const checkErr = validateCheckItem(item, getStateInternal(), existing);
+      if (checkErr) return { ok: false, error: checkErr };
       auditSave('checks', 'check', item, 'شيك ' + (item.checkNo || ''));
       break;
     }
@@ -1783,85 +3248,229 @@ function handle(action, data) {
       if (!row) return { ok: false, error: 'الشيك غير موجود' };
       const check = JSON.parse(row.data);
       if (data.status === 'cleared' && check.status !== 'cleared' &&
-          !Logic.isPosted(getState(), 'check', check.id)) {
+          !Logic.isPosted(getStateInternal(), 'check', check.id)) {
         return { ok: false, error: 'تحصيل/صرف الشيك بيتم بزر «ترحيل» عشان الفلوس تتحرك فعلًا في الخزينة/البنك' };
       }
       if (check.status === 'cleared' && data.status !== 'cleared' &&
-          Logic.isPosted(getState(), 'check', check.id)) {
+          Logic.isPosted(getStateInternal(), 'check', check.id)) {
         return { ok: false, error: 'الشيك ده اترحّل خلاص — إلغِ سند الترحيل الأول لو عايز ترجّع حالته' };
       }
+      if (!['pending', 'under_collection', 'cleared', 'bounced', 'cancelled']
+          .includes(data.status))
+        return { ok: false, error: 'حالة الشيك مش معروفة' };
+      const checkStatusPeriodErr = periodError(check.issueDate, 'تغيير حالة شيك');
+      if (checkStatusPeriodErr) return { ok: false, error: checkStatusPeriodErr };
       check.status = data.status;
-      check.statusHistory = (check.statusHistory || []).concat([{ status: data.status, date: new Date().toISOString().slice(0, 10) }]);
+      check.statusHistory = (check.statusHistory || []).concat([{ status: data.status, date: Logic.localDate() }]);
       saveItem('checks', check);
       audit('update', 'check', check.id, 'شيك ' + (check.checkNo || ''),
         'الحالة بقت: ' + data.status);
       break;
     }
     case 'saveAdvance': {
-      const item = data.item || {};
-      const amt = Number(item.amount);
-      if (!Number.isFinite(amt) || amt <= 0)
-        return { ok: false, error: 'مبلغ السلفة لازم يكون أكبر من صفر' };
-      if (typeof item.settled === 'number' && item.settled > amt)
-        return { ok: false, error: 'المبلغ المُسوّى أكبر من مبلغ السلفة نفسها' };
-      // تطبيع: boolean القديم (true=كامل/ false=صفر) بيتحول لرقم عند الحفظ (توافق v7)
-      if (item.settled !== undefined) item.settled = Logic.settledValue(item);
-      // الشخص لازم يكون جهة مكوّدة موجودة فعلًا — إلا سلفة قديمة
-      // مسجلة باسم حر/جهة اتمسحت: تعديلها يفضل شغال بنفس مرجعها
-      const partiesNow = readTable('parties');
-      const existingAdv = readTable('advances').find(x => x.id === item.id);
-      if (!item.partyId && !(existingAdv && !existingAdv.partyId))
-        return { ok: false, error: 'اختار مين اللي أخد السلفة / العهدة' };
-      if (item.partyId && !partiesNow.some(x => x.id === item.partyId) &&
-          !(existingAdv && existingAdv.partyId === item.partyId))
-        return { ok: false, error: 'الشخص المختار للسلفة مش موجود في الجهات — اختاره من قائمة الموظفين والمهندسين' };
+      const rawAdvance = data.item || {};
+      const existingAdv = rawAdvance.id
+        ? readTable('advances').find(x => x.id === rawAdvance.id) : null;
+      const preparedAdvance = prepareAdvanceItem(rawAdvance,
+        getStateInternal(), existingAdv, data);
+      if (preparedAdvance.error) return { ok: false, error: preparedAdvance.error };
+      const item = preparedAdvance.item;
       const aperr = periodError(item.date, existingAdv ? 'تعديل سلفة / عهدة' : 'تسجيل سلفة / عهدة') ||
         (existingAdv ? periodError(existingAdv.date, 'تعديل سلفة / عهدة') : null);
       if (aperr) return { ok: false, error: aperr };
-      if (!item.voucherNo) item.voucherNo = (existingAdv && existingAdv.voucherNo) ||
-        Logic.nextAdvanceNo(readTable('advances'));
+      if (!item.voucherNo || readTable('advances').some(x =>
+          x.id !== item.id && x.voucherNo === item.voucherNo))
+        item.voucherNo = Logic.nextAdvanceNo(readTable('advances'));
       auditSave('advances', 'advance', item,
         'سلفة / عهدة ' + item.voucherNo + ' — ' + Logic.fmt(item.amount) + ' جنيه');
       break;
     }
     case 'saveBudget': {
       const item = data.item || {};
-      const berr = Logic.validateBudgetItem(getState(), item);
+      const berr = Logic.validateBudgetItem(getStateInternal(), item);
       if (berr) return { ok: false, error: berr };
       item.category = String(item.category).trim();
       item.planned = Number(item.planned);
       item.notes = String(item.notes || '').trim();
       const existingBud = readTable('budgets').find(x => x.id === item.id);
+      const budgetRefErr = refError(getStateInternal(), 'projects', item.projectId,
+        'مشروع بند الخطة', { existingId: existingBud && existingBud.projectId });
+      if (budgetRefErr) return { ok: false, error: budgetRefErr };
+      if ((!existingBud || money2(existingBud.planned) !== money2(item.planned) ||
+           existingBud.projectId !== item.projectId ||
+           existingBud.category !== item.category) &&
+          (projectHasClosedActivity(getStateInternal(), item.projectId) ||
+           (existingBud && projectHasClosedActivity(getStateInternal(), existingBud.projectId))))
+        return { ok: false, error: 'المشروع ده له نشاط في فترة مقفلة — بند الخطة ما يتغيرش بأثر رجعي. افتح الفترة الأول' };
       auditSave('budgets', 'budget', item,
         'خطة تكلفة: ' + item.category + ' — ' + Logic.fmt(item.planned) + ' جنيه'
         + (existingBud ? ' (كانت ' + Logic.fmt(existingBud.planned) + ')' : ''));
       break;
     }
     case 'deleteBudget': return deleteBudget(data.id);
-    case 'saveGuarantee': auditSave('guarantees', 'guarantee', data.item || {},
-      'خطاب ضمان ' + ((data.item && data.item.kind) || '')); break;
+    case 'saveGuarantee': {
+      const item = Object.assign({}, data.item || {});
+      const existing = readTable('guarantees').find(x => x.id === item.id);
+      Logic.mergeProtectedFields(existing, item);
+      item.amount = Number(item.amount);
+      item.coverAmount = Number(item.coverAmount || 0);
+      item.commission = Number(item.commission || 0);
+      if (!Number.isFinite(item.amount) || item.amount <= 0)
+        return { ok: false, error: 'مبلغ خطاب الضمان لازم يكون أكبر من صفر' };
+      if (!Number.isFinite(item.coverAmount) || item.coverAmount < 0 ||
+          !Number.isFinite(item.commission) || item.commission < 0)
+        return { ok: false, error: 'غطاء وعمولة خطاب الضمان لازم يكونوا أرقامًا صفرًا أو أكبر' };
+      for (const d of [item.issueDate, item.expiryDate])
+        if (d && !Logic.isDateStr(d))
+          return { ok: false, error: 'تاريخ خطاب الضمان مش صحيح' };
+      if (item.issueDate && item.expiryDate && item.expiryDate < item.issueDate)
+        return { ok: false, error: 'تاريخ انتهاء خطاب الضمان قبل تاريخ إصداره' };
+      const gperr = periodError(item.issueDate || Logic.localDate(),
+          existing ? 'تعديل خطاب ضمان' : 'تسجيل خطاب ضمان') ||
+        (existing && existing.issueDate
+          ? periodError(existing.issueDate, 'تعديل خطاب ضمان') : null);
+      if (gperr) return { ok: false, error: gperr };
+      const stateNow = getStateInternal();
+      for (const [table, id, label, oldId] of [
+        ['projects', item.projectId, 'مشروع خطاب الضمان', existing && existing.projectId],
+        ['parties', item.partyId, 'جهة خطاب الضمان', existing && existing.partyId],
+        ['accounts', item.accountId, 'حساب خطاب الضمان', existing && existing.accountId]
+      ]) {
+        if (!id) continue;
+        const err = refError(stateNow, table, id, label,
+          { existingId: oldId, activeAccount: table === 'accounts' });
+        if (err) return { ok: false, error: err };
+      }
+      if (existing && item.projectId &&
+          projectHasClosedActivity(stateNow, item.projectId) &&
+          (money2(existing.amount) !== money2(item.amount) ||
+           money2(existing.coverAmount) !== money2(item.coverAmount) ||
+           money2(existing.commission) !== money2(item.commission) ||
+           (existing.issueDate || '') !== (item.issueDate || '') ||
+           (existing.expiryDate || '') !== (item.expiryDate || '')))
+        return { ok: false, error: 'المشروع ده له نشاط في فترة مقفلة — مبلغ وغطاء وعمولة وتواريخ خطاب الضمان ما يتغيروش بأثر رجعي. افتح الفترة الأول' };
+      auditSave('guarantees', 'guarantee', item,
+        'خطاب ضمان ' + (item.kind || ''));
+      break;
+    }
     case 'saveRecurring': {
-      const item = data.item || {};
-      Logic.mergeProtectedFields(readTable('recurring').find(x => x.id === item.id), item);
+      const item = Object.assign({}, data.item || {});
+      const existing = readTable('recurring').find(x => x.id === item.id);
+      Logic.mergeProtectedFields(existing, item);
+      if (existing) {
+        item.postedPeriods = existing.postedPeriods || [];
+        item.postedTxId = existing.postedTxId || null;
+        item.postedDate = existing.postedDate || null;
+        item.lastPosted = existing.lastPosted || null;
+      }
+      item.amount = Number(item.amount);
+      item.day = Number(item.day || 1);
+      if (!String(item.name || '').trim())
+        return { ok: false, error: 'اكتب اسم المصروف المتكرر' };
+      if (!Number.isFinite(item.amount) || item.amount <= 0)
+        return { ok: false, error: 'مبلغ المصروف المتكرر لازم يكون أكبر من صفر' };
+      if (!Number.isInteger(item.day) || item.day < 1 || item.day > 31)
+        return { ok: false, error: 'يوم المصروف المتكرر لازم يكون من 1 ل31' };
+      if (item.projectId) {
+        const err = refError(getStateInternal(), 'projects', item.projectId,
+          'مشروع المصروف المتكرر', { existingId: existing && existing.projectId });
+        if (err) return { ok: false, error: err };
+      }
+      if (existing && (existing.postedPeriods || []).length &&
+          closedThroughValue() &&
+          (money2(existing.amount) !== money2(item.amount) ||
+           (existing.category || '') !== (item.category || '') ||
+           (existing.projectId || null) !== (item.projectId || null) ||
+           Number(existing.day || 1) !== item.day) &&
+          (existing.postedPeriods || []).some(p =>
+            String(p) <= String(closedThroughValue()).slice(0, 7)))
+        return { ok: false, error: 'المصروف المتكرر ده اترحّل في فترة مقفلة — مبلغه وبنده ومشروعه ويومه ما يتغيروش بأثر رجعي' };
       auditSave('recurring', 'recurring', item, 'مصروف متكرر: ' + (item.name || ''));
       break;
     }
     case 'saveLabor': {
-      const item = data.item || {};
+      const item = Object.assign({}, data.item || {});
       const existing = readTable('labor').find(x => x.id === item.id);
       Logic.mergeProtectedFields(existing, item);
-      const perr = Logic.postedEditError(getState(), 'labor', existing, item);
+      const perr = Logic.postedEditError(getStateInternal(), 'labor', existing, item);
       if (perr) return { ok: false, error: perr };
-      if (existing && item.status === undefined) item.status = existing.status;
-      const lperr = periodError(item.date, existing ? 'تعديل يومية عمال' : 'تسجيل يومية عمال');
+      if (existing) {
+        item.status = existing.status;
+        item.postedTxId = existing.postedTxId || null;
+        item.postedDate = existing.postedDate || null;
+      } else if (item.status === 'paid') {
+        return { ok: false, error: 'يومية العمال بتتسجل مستحقة الأول، والدفع بترحيلها لسند صرف' };
+      }
+      const lperr = periodError(item.date, existing ? 'تعديل يومية عمال' : 'تسجيل يومية عمال') ||
+        (existing ? periodError(existing.date, 'تعديل يومية عمال') : null);
       if (lperr) return { ok: false, error: lperr };
+      if (!Logic.isDateStr(item.date || ''))
+        return { ok: false, error: 'تاريخ يومية العمال مش صحيح' };
+      const projectErr = refError(getStateInternal(), 'projects', item.projectId,
+        'مشروع يومية العمال', { existingId: existing && existing.projectId });
+      if (projectErr) return { ok: false, error: projectErr };
+      item.workers = Number(item.workers || 0);
+      item.dailyWage = Number(item.dailyWage || 0);
+      item.advances = Number(item.advances || 0);
+      if (!Number.isFinite(item.workers) || item.workers < 0 ||
+          !Number.isFinite(item.dailyWage) || item.dailyWage < 0 ||
+          !Number.isFinite(item.advances) || item.advances < 0)
+        return { ok: false, error: 'عدد العمال والأجر والسلف لازم يكونوا أرقامًا صفرًا أو أكبر' };
+      if (item.workers * item.dailyWage <= 0)
+        return { ok: false, error: 'إجمالي يومية العمال لازم يكون أكبر من صفر' };
+      if (item.advances > item.workers * item.dailyWage)
+        return { ok: false, error: 'سلف يومية العمال أكبر من إجمالي اليومية' };
       auditSave('labor', 'labor', item, 'يومية عمال ' + (item.date || ''));
       break;
     }
-    case 'saveCashCount': auditSave('cash_counts', 'cashCount', data.item || {}, 'جرد خزينة'); break;
+    case 'saveCashCount': {
+      const item = Object.assign({}, data.item || {});
+      const existing = readTable('cash_counts').find(x => x.id === item.id);
+      if (!Logic.isDateStr(item.date || ''))
+        return { ok: false, error: 'تاريخ جرد الخزينة مش صحيح' };
+      const cperr = periodError(item.date, existing ? 'تعديل جرد خزينة' : 'تسجيل جرد خزينة') ||
+        (existing ? periodError(existing.date, 'تعديل جرد خزينة') : null);
+      if (cperr) return { ok: false, error: cperr };
+      const accountErr = refError(getStateInternal(), 'accounts', item.accountId,
+        'حساب جرد الخزينة', { existingId: existing && existing.accountId });
+      if (accountErr) return { ok: false, error: accountErr };
+      let total = 0;
+      const denominations = item.denominations && typeof item.denominations === 'object'
+        ? item.denominations : {};
+      for (const [denom, count] of Object.entries(denominations)) {
+        const d = Number(denom);
+        const c = Number(count);
+        if (!Number.isFinite(d) || d <= 0 || !Number.isFinite(c) || c < 0)
+          return { ok: false, error: 'فئات جرد الخزينة لازم تكون أرقامًا صحيحة' };
+        total += d * c;
+      }
+      item.total = money2(total);
+      auditSave('cash_counts', 'cashCount', item, 'جرد خزينة');
+      break;
+    }
     case 'saveSettings': {
       const s = data.settings || {};
       const before = settingsState();
+      if (s.taxRates) {
+        for (const [key, value] of Object.entries(s.taxRates)) {
+          const rate = Number(value);
+          if (!Number.isFinite(rate) || rate < 0 || rate > 100)
+            return { ok: false, error: 'نسبة الضريبة «' + key + '» لازم تكون بين صفر و100' };
+        }
+      }
+      if (s.fxRates) {
+        for (const [key, value] of Object.entries(s.fxRates)) {
+          const rate = Number(value);
+          if (!Number.isFinite(rate) || rate <= 0)
+            return { ok: false, error: 'سعر تحويل «' + key + '» لازم يكون أكبر من صفر' };
+        }
+      }
+      if (s.idleLockMinutes != null &&
+          (!Number.isFinite(Number(s.idleLockMinutes)) || Number(s.idleLockMinutes) < 0))
+        return { ok: false, error: 'مدة القفل التلقائي لازم تكون صفرًا أو أكبر' };
+      if (s.backupSchedule && s.backupSchedule.mode &&
+          !Logic.BACKUP_SCHEDULE_MODES.includes(s.backupSchedule.mode))
+        return { ok: false, error: 'وضع جدولة النسخ الاحتياطي مش معروف' };
       if (s.companyName != null) setSetting('companyName', s.companyName);
       if (s.taxRates) setSetting('taxRates', JSON.stringify(s.taxRates));
       if (s.idleLockMinutes != null) setSetting('idleLockMinutes', String(s.idleLockMinutes));
@@ -1907,12 +3516,13 @@ function handle(action, data) {
     case 'deleteChartAccount': return deleteChartAccount(data.code);
     case 'saveManualEntry': return saveManualEntry(data.item);
     case 'deleteManualEntry': return deleteManualEntry(data.id);
-    case 'runScheduledBackup': return runScheduledBackupIfDue(!!data.force);
+    case 'runScheduledBackup': return runScheduledBackupIfDue({ force: !!data.force, password: data.password });
     case 'wipeAll': return wipeAll(data.wipePassword);
     case 'exportBackup': {
       const r = exportBackup();
       setSetting('lastBackupAt', new Date().toISOString());
-      audit('backup', 'backup', null, 'تنزيل نسخة احتياطية', '');
+      audit('backup', 'backup', null, 'تنزيل نسخة احتياطية',
+        PLAIN_BACKUP_WARNING);
       r.state = getState();
       return r;
     }
@@ -1931,9 +3541,15 @@ function handle(action, data) {
     case 'recordPrint': return recordPrint(data);
     case 'recordExport': return recordExport(data);
     case 'manualBackup': {
-      const b = autoBackup('manual');
-      if (b.ok) audit('backup', 'backup', null, 'نسخة أمان يدوية', b.path);
-      return b.ok ? { ok: true, backupPath: b.path, backupName: b.name, state: getState() } : b;
+      const b = autoBackup('manual',
+        data.password && String(data.password).length >= 4
+          ? { password: data.password } : {});
+      if (b.ok) audit('backup', 'backup', null, 'نسخة أمان يدوية',
+        b.path + (b.encrypted ? ' — مشفرة بباسورد' : ' — ' + PLAIN_BACKUP_WARNING));
+      return b.ok ? { ok: true, backupPath: b.path, backupName: b.name,
+        encrypted: !!b.encrypted, warning: b.warning || '',
+        orphanedAttachments: b.orphanedAttachments || 0,
+        state: getState() } : b;
     }
     case 'seedDemo': {
       const r = seedDemo();

@@ -25,7 +25,7 @@ if errorlevel 1 goto :restore_failed
 call :restore_asset "src\renderer\fonts\NotoSansArabic-Regular.ttf"
 if errorlevel 1 goto :restore_failed
 echo ============================================
-echo   Construction ERP - Build Setup EXE v25 (25.0.0)
+echo   Construction ERP - Build Setup EXE v26.0.1 (26.0.1)
 echo ============================================
 echo.
 where node >nul 2>nul

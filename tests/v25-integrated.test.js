@@ -388,7 +388,8 @@ test('v25 تكامل DB: مرفقات جهة وشيك وسلفة وضمان وط
     dueDate: '2026-12-25', status: 'pending' } });
   assert.strictEqual(r.ok, true, r.error);
   r = call('saveAdvance', { item: { id: 'v25-advance', partyId: employee.id,
-    projectId: project.id, date: '2026-12-20', dueDate: '2026-12-27',
+    projectId: project.id, accountId: account.id, paymentMethod: 'كاش',
+    cashPosted: true, date: '2026-12-20', dueDate: '2026-12-27',
     amount: 2000, settled: 0, purpose: 'عهدة اختبار' } });
   assert.strictEqual(r.ok, true, r.error);
   r = call('saveGuarantee', { item: { id: 'v25-guarantee', kind: 'ابتدائي',
