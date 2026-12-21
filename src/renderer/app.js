@@ -1440,7 +1440,10 @@ function options(list,value,labelFn,emptyLabel){
   return h;
 }
 function field(label,inner,hint){
-  return '<div class="field"><label>'+esc(label)+(hint?' <span class="hint">'+esc(hint)+'</span>':'')+'</label>'+inner+'</div>';
+  /* v26.0.3: التلميح تحت الخانة لا داخل التسمية، حتى لا تطول
+   * تسمية عن جارتها وتنزل خانة وتطلع اللي جنبها. */
+  return '<div class="field"><label>'+esc(label)+'</label>'+inner
+    +(hint?'<div class="hint field-hint">'+esc(hint)+'</div>':'')+'</div>';
 }
 const inp=(name,val,type,attrs)=>'<input name="'+name+'" type="'+(type||'text')+'" value="'+esc(val==null?'':val)+'" '+(attrs||'')+'>';
 const sel=(name,opts)=>'<select name="'+name+'">'+opts+'</select>';
@@ -2998,7 +3001,7 @@ function boqTabHtml(pr){
 }
 function coLineRow(l,i,pr){
   const base=boqItems().filter(x=>x.projectId===pr.id);
-  return '<div class="form-grid" style="margin-bottom:12px">'
+  return '<div class="form-grid co-line" style="margin-bottom:12px">'
     +field('البند',sel('coBoq_'+i,options(base,l.boqItemId||'',
         x=>x.description+' ('+qtyFmt(x.quantity)+' '+(x.unit||'')+')','— بند جديد —')))
     +field('وصف البند الجديد',inp('coDesc_'+i,l.description,'text','placeholder="لو بند جديد اكتب وصفه"'))
@@ -4164,7 +4167,7 @@ function allocRow(al,i,isReceipt){
     +(canFilter?'':' style="display:none"')+'>'+(showAll?'مشاريع الجهة دي بس':'عرض كل المشاريع')+'</button>'
     +'<div class="hint alloc-filter-hint">'
     +(canFilter&&!showAll?'المشاريع والمستخلصات المعروضة بتاعة الجهة المختارة بس':'')+'</div></div>'
-    +'<div class="field"><label>على مستخلص / فاتورة إيه؟ (اختياري)</label><select data-v="billingId">'+billingOpts+'</select></div>'
+    +'<div class="field"><label>مستخلص / فاتورة (اختياري)</label><select data-v="billingId">'+billingOpts+'</select></div>'
     +'<div class="field"><label>البند</label><select data-v="category">'
     +options(isReceipt?REC_CATEGORIES:payCategories(),al.category||VD.category)+'</select></div>'
     +'<div class="field"><label>دي طبيعتها إيه؟</label><select data-v="nature">'
@@ -4174,9 +4177,9 @@ function allocRow(al,i,isReceipt){
     +'<option value="tax"'+(allocationNatureUi(isReceipt?'receipt':'payment',al)==='tax'?' selected':'')+'>'
     +(isReceipt?'استرداد / تسوية ضرائب مستحقة':'سداد ضرائب مستحقة')+'</option></select>'
     +'<div class="hint">المباشر لا يسيب رصيد على الجهة؛ تحت الحساب يتخصم من مستخلص/فاتورة بعدين؛ سداد الضرائب بيقفل المستحق الضريبي ومش محتاج جهة أو مشروع</div></div>'
-    +'<div class="field"><label>نوع الضريبة (لو سداد ضرائب)</label><select data-v="taxType">'
+    +'<div class="field"><label>نوع الضريبة</label><select data-v="taxType">'
     +options([{id:'vat',name:'قيمة مضافة'},{id:'schedule',name:'ضريبة جدول'},{id:'withholding',name:'خصم أرباح تجارية وصناعية'},{id:'prepaid',name:'مخصومة مقدمًا / تحت حساب الضريبة'}],al.taxType||'vat')
-    +'</select></div>'
+    +'</select><div class="hint field-hint">لو طبيعة السطر سداد ضرائب</div></div>'
     +'<div class="field"><label>المبلغ (جنيه)</label>'
     +'<input data-v="amount" type="number" step="0.01" min="0" value="'+esc(al.amount)+'" placeholder="0"></div>'
     +'<button type="button" class="btn-remove" data-act="del-alloc" data-row="'+i+'" title="حذف السطر">✕</button></div>';
@@ -4228,8 +4231,9 @@ function lineRow(l,i,isReceipt){
     +'<div class="field"><label>المبلغ ('+esc(foreign?accountCurrencyLabel(acc):'جنيه')+')</label>'
     +'<input data-v="amount" type="number" step="0.01" min="0" value="'+esc(l.amount)+'" placeholder="0"></div>'
     +(foreign
-      ? '<div class="field"><label>سعر التحويل (جنيه لكل '+esc(accountCurrencyLabel(acc))+')</label>'
-        +'<input data-v="fxRate" type="number" step="0.0001" min="0" value="'+esc(l.fxRate||'')+'" placeholder="مثال: 48.50"></div>'
+      ? '<div class="field"><label>سعر التحويل</label>'
+        +'<input data-v="fxRate" type="number" step="0.0001" min="0" value="'+esc(l.fxRate||'')+'" placeholder="مثال: 48.50">'
+        +'<div class="hint field-hint">جنيه لكل '+esc(accountCurrencyLabel(acc))+'</div></div>'
       : '<input data-v="fxRate" type="hidden" value="">')
     +'<div class="field"><label>مرجع (رقم شيك / تحويل)</label>'
     +'<input data-v="ref" type="text" value="'+esc(l.ref||'')+'"></div>'
@@ -7363,7 +7367,7 @@ VIEWS.accountant=function(params){
       +field('التاريخ',inp('date',edit.date||todayISO(),'date','required'))
       +field('البيان',inp('description',edit.description,'text','placeholder="مثال: تسوية مصروفات مستحقة"'))
       +'</div><h3 style="margin:18px 0 10px">أسطر القيد</h3>'
-      +MAN_LINES.lines.map((l,i)=>'<div class="form-grid" style="margin-bottom:12px">'
+      +MAN_LINES.lines.map((l,i)=>'<div class="form-grid journal-line" style="margin-bottom:12px">'
         +field('الحساب',sel('manCode_'+i,options(chart.map(c=>({id:c.code,name:c.code+' — '+c.name})),String(l.code))))
         +field('مدين (جنيه)',inp('manDebit_'+i,l.debit,'number','step="0.01" min="0"'))
         +field('دائن (جنيه)',inp('manCredit_'+i,l.credit,'number','step="0.01" min="0"'))
@@ -7471,7 +7475,7 @@ VIEWS.accountant=function(params){
       +field('تاريخ البداية',inp('date',edit.date||todayISO(),'date','required'))
       +field('البيان',inp('description',edit.description,'text','placeholder="مثال: أرصدة أول مدة 2026"'))
       +'</div><h3 style="margin:18px 0 10px">أسطر القيد</h3>'
-      +OPEN_LINES.lines.map((l,i)=>'<div class="form-grid" style="margin-bottom:12px">'
+      +OPEN_LINES.lines.map((l,i)=>'<div class="form-grid journal-line" style="margin-bottom:12px">'
         +field('الحساب',sel('openCode_'+i,options(chart.map(c=>({id:c.code,name:c.code+' — '+c.name})),String(l.code))))
         +field('مدين (جنيه)',inp('openDebit_'+i,l.debit,'number','step="0.01" min="0"'))
         +field('دائن (جنيه)',inp('openCredit_'+i,l.credit,'number','step="0.01" min="0"'))

@@ -655,3 +655,136 @@ input.field-invalid,select.field-invalid,textarea.field-invalid{
   .topbar{display:none !important}
   .main{margin:0;padding:10px}
 }
+
+/* ===== v26.0.3: محاذاة خانات الإدخال =====
+   السبب كان مزدوجًا: التلميح داخل التسمية يطيلها عن جارتها،
+   وصف السند فيه 7 خانات على شبكة 5 أعمدة فتنضغط وتلتف التسميات،
+   مع align-items:end فتطلع خانة وتنزل اللي جنبها.
+   الحل: منطقة تسمية ثابتة بسطرين، التلميح/الخطأ/الأزرار تحت
+   الخانة، ارتفاع خانة موحد، ومحاذاة من الأعلى دائمًا. */
+:root{
+  --field-label-h:51px;
+  --field-label-gap:6px;
+  --field-control-h:56px;
+  --dyn-label-h:45px;
+}
+.form-grid{align-items:start;row-gap:18px;column-gap:16px}
+.field{min-width:0;align-self:start}
+.field>label{
+  display:flex;align-items:flex-end;
+  min-height:var(--field-label-h);line-height:1.45;
+  margin-bottom:var(--field-label-gap);
+  overflow-wrap:break-word;
+}
+.field>input:not([type="hidden"]),.field>select,.field>textarea,
+.search-box>input,.top-search>input,.denom>input{
+  display:block;width:100%;height:var(--field-control-h);min-height:var(--field-control-h);
+  line-height:1.35;padding-block:10px;
+}
+.field>textarea{height:auto;min-height:96px;resize:vertical}
+.field>input[type="file"]{padding-block:12px}
+.field>.hint,.field>.field-hint{
+  display:block;margin-top:7px;line-height:1.5;
+}
+.field>.btn-quick{
+  display:inline-flex;align-items:center;justify-content:center;
+  min-height:42px;margin-top:8px;margin-inline-end:6px;
+  line-height:1.35;vertical-align:top;white-space:normal;
+}
+.field>button.btn{
+  display:inline-flex;align-items:center;justify-content:center;
+  min-height:var(--field-control-h);line-height:1.35;white-space:normal;
+}
+.field>.check-line{
+  min-height:var(--field-control-h);padding-top:0;align-items:center;
+}
+.form-grid>.check-line{
+  align-self:start;min-height:var(--field-control-h);
+  margin-top:calc(var(--field-label-h) + var(--field-label-gap));
+  padding-top:0;align-items:center;line-height:1.45;
+}
+.field-error-note{margin-top:7px}
+
+/* صفوف السندات والمشتريات: أعمدة واسعة صريحة بدل انضغاط 7 خانات
+   في 5 أعمدة. زر الحذف في عمود ثابت ومحاذى لخط الخانات نفسه. */
+.dyn-row{align-items:start;row-gap:16px;column-gap:12px}
+.dyn-row.alloc{grid-template-columns:repeat(4,minmax(0,1fr)) 52px}
+.dyn-row.line{grid-template-columns:repeat(3,minmax(0,1fr)) 52px}
+.dyn-row .field>label{min-height:var(--dyn-label-h)}
+.dyn-row>.btn-remove{
+  align-self:start;width:52px;height:var(--field-control-h);min-height:var(--field-control-h);
+  margin-top:calc(var(--dyn-label-h) + var(--field-label-gap));
+  display:flex;align-items:center;justify-content:center;line-height:1;
+}
+.dyn-row .field>.hint{margin-top:7px}
+
+/* الفلاتر والبحث: البحث والأزرار بلا تسمية تنزل لخط الخانات نفسه،
+   بدل محاذاة سفلية تتأثر بأي تلميح أو خطأ تحت خانة. */
+.filter-bar{align-items:flex-start;row-gap:14px}
+.filter-bar>.field{flex:1 1 200px;min-width:min(200px,100%)}
+.filter-bar>.search-box{flex:2 1 260px;min-width:min(240px,100%)}
+.filter-bar:has(>.field)>.search-box,
+.filter-bar:has(>.field)>button,
+.filter-bar:has(>.field)>.tab{
+  margin-top:calc(var(--field-label-h) + var(--field-label-gap));
+}
+.filter-bar:has(>.field)>button,
+.filter-bar:has(>.field)>.tab{
+  min-height:var(--field-control-h);display:inline-flex;align-items:center;justify-content:center;
+}
+.filter-bar:has(>.field)>span.muted{
+  margin-top:calc(var(--field-label-h) + var(--field-label-gap));
+  min-height:var(--field-control-h);display:flex;align-items:center;
+}
+
+@media (max-width:1250px){
+  .dyn-row.alloc{grid-template-columns:repeat(3,minmax(0,1fr)) 52px}
+  .dyn-row.line{grid-template-columns:repeat(2,minmax(0,1fr)) 52px}
+}
+@media (max-width:760px){
+  .dyn-row.alloc,.dyn-row.line{grid-template-columns:minmax(0,1fr)}
+  .dyn-row>.btn-remove{width:100%;height:48px;min-height:48px;margin-top:0}
+  .form-grid>.check-line{margin-top:0}
+  .filter-bar>.field,.filter-bar>.search-box{flex-basis:100%}
+  .filter-bar:has(>.field)>.search-box{margin-top:0}
+}
+/* زر الحذف آخر عنصر في DOM؛ تثبيته في عموده يمنع وقوع خانة
+   «طبيعتها» أو مبلغ طريقة الدفع في عمود الحذف الضيق. */
+.dyn-row.alloc>.btn-remove{grid-column:5;grid-row:1}
+.dyn-row.line>.btn-remove{grid-column:4;grid-row:1}
+@media (max-width:1250px){
+  .dyn-row.alloc>.btn-remove{grid-column:4}
+  .dyn-row.line>.btn-remove{grid-column:3}
+}
+@media (max-width:760px){
+  .dyn-row.alloc>.btn-remove,.dyn-row.line>.btn-remove{grid-column:auto;grid-row:auto}
+}
+/* زر الحذف خارج شبكة الخانات في مساحة محجوزة، حتى لا تقع خانة
+   المبلغ/المرجع في عموده الضيق عند التفاف الصف الثاني. */
+.dyn-row{position:relative;padding-inline-end:78px}
+.dyn-row.alloc{grid-template-columns:repeat(4,minmax(0,1fr))}
+.dyn-row.line{grid-template-columns:repeat(3,minmax(0,1fr))}
+.dyn-row>.btn-remove{
+  position:absolute;top:65px;inset-inline-end:14px;margin-top:0;
+  grid-column:auto;grid-row:auto;
+}
+@media (max-width:1250px){
+  .dyn-row.alloc{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .dyn-row.line{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:760px){
+  .dyn-row{padding-inline-end:14px}
+  .dyn-row.alloc,.dyn-row.line{grid-template-columns:minmax(0,1fr)}
+  .dyn-row>.btn-remove{position:static;width:100%}
+}
+
+/* أسطر القيود وأوامر التغيير: زر حذف السطر في نفس صف الخانات. */
+.form-grid.journal-line{grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,1fr) 150px}
+.form-grid.co-line{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media (max-width:1100px){
+  .form-grid.journal-line{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .form-grid.co-line{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:760px){
+  .form-grid.journal-line,.form-grid.co-line{grid-template-columns:minmax(0,1fr)}
+}
