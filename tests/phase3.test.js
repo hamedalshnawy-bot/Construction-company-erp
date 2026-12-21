@@ -440,7 +440,7 @@ test('ترابط: سيناريو متكامل — كل الأرقام مسمّع
   // فاتورة مورد 250,000 — وصرف 200,000 من البنك
   st = mk('saveBilling', { id: 'lk-b2', kind: 'supplier_invoice', partyId: 'lk-sup',
     projectId: 'lk-proj', date: D + '02', dueDate: D + '22', gross: 250000, net: 250000, status: 'approved' });
-  r = call('saveVoucher', { tx: { date: D + '06', kind: 'payment', category: 'خامات',
+  r = call('saveVoucher', { tx: { confirmOverdraft: true, date: D + '06', kind: 'payment', category: 'خامات',
     description: 'صرف للمورد', lines: [{ accountId: 'lk-bank', amount: 200000 }],
     allocations: [{ partyId: 'lk-sup', projectId: 'lk-proj', billingId: 'lk-b2', amount: 200000 }] } });
   assert.strictEqual(r.ok, true, r.error); st = r.state;
@@ -533,7 +533,7 @@ test('ترابط: سيناريو متكامل — كل الأرقام مسمّع
   assert.strictEqual(ps.contractValue, 5000000);
   assert.strictEqual(ps.received, 600000);
   assert.strictEqual(ps.paid, 378000); // 200 مورد +100 مقاول +40 شيك +8 يومية +30 تسوية عهدة مصروف
-  assert.strictEqual(ps.owed, 195000); // 10 مورد +185 مقاول
+  assert.strictEqual(ps.owed, 225000); // 10 مورد +185 مقاول +15 احتجاز +15 زيادة شيك
   assert.strictEqual(ps.remaining, 4400000);
   assert.strictEqual(ps.expectedProfit, 3300000); // 5,000,000 − خطة 1,700,000
   assert.strictEqual(ps.retentionHeldForUs, 50000);
@@ -550,7 +550,7 @@ test('ترابط: سيناريو متكامل — كل الأرقام مسمّع
   // الالتزامات والتنبيهات وأقدر أصرف
   const obs = Logic.obligations(st, D + '18')
     .filter(o => o.project && o.project.id === 'lk-proj');
-  assert.strictEqual(obs.reduce((s, o) => s + o.amount, 0), 220000); // 195 مستحقات +25 شيك
+  assert.strictEqual(obs.reduce((s, o) => s + o.amount, 0), 210000); // 195 مستحقات +15 احتجاز (الشيك بلا مشروع فيظهر في الالتزامات العامة)
   const alerts = Logic.homeAlerts(st, D + '18');
   const overdue = alerts.find(a => a.type === 'client_overdue');
   assert.ok(overdue && overdue.amount >= 350000, 'تنبيه تأخير العميل بمبلغ المستخلص المتبقي');

@@ -158,7 +158,7 @@ test('v25 مقارنة المشاريع ولوحة المدير من نفس مل
   assert.strictEqual(cmp.rows[0].expectedProfit,
     Logic.projectSummary(s, 'p1').expectedProfit);
   assert.strictEqual(cmp.rows[0].remainingToCollect, 60000);
-  assert.strictEqual(cmp.rows[0].profitMarginPct, 15);
+  assert.strictEqual(cmp.rows[0].profitMarginPct, 40); // عقد 200 − خطة 120 = 80
   assert.strictEqual(cmp.rows[1].archived, true);
   assert.strictEqual(cmp.rows[1].expectedProfit, -30000);
   assert.strictEqual(cmp.totals.archivedCount, 1);

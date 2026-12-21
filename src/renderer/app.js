@@ -153,7 +153,7 @@ const PARTY_KINDS = { client:'عميل', supplier:'مورد', contractor:'مقا
 const ACCOUNT_TYPES = { cash:'خزينة كاش', bank:'حساب بنك', wallet:'محفظة موبايل', check:'شيكات' };
 const WALLET_PROVIDERS = ['InstaPay','فودافون كاش','أورانج كاش','اتصالات كاش','WE Pay'];
 const METHODS = ['كاش','تحويل بنكي','InstaPay','فودافون كاش','أورانج كاش','اتصالات كاش','WE Pay','شيك'];
-const PAY_CATEGORIES = ['دفعة تحت الحساب','مواد بناء','أجور عمال','مرتبات وأجور','مقاولين باطن','معدات وإيجارات معدات','نقل ومحروقات','إيجارات','إيجار مقر','شاي وقهوة','ضرائب ورسوم','مصروفات إدارية','صيانة','مصروفات أخرى','أخرى'];
+const PAY_CATEGORIES = ['دفعة تحت الحساب','مواد بناء','أجور عمال','مرتبات وأجور','مقاولين باطن','معدات وإيجارات معدات','نقل ومحروقات','إيجارات','إيجار مقر','شاي وقهوة','ضرائب ورسوم','سداد ضرائب مستحقة','مصروفات إدارية','صيانة','مصروفات أخرى','أخرى'];
 const REC_CATEGORIES = ['مستخلص','دفعة مقدمة','دفعة تحت الحساب','بيع مواد','إيرادات أخرى','أخرى'];
 const BILLING_KINDS = { client_cert:'مستخلص عميل', contractor_cert:'مستخلص مقاول باطن', supplier_invoice:'فاتورة مورد' };
 const CHECK_STATUS = { pending:'لسه ما اتصرفش', issued:'لسه ما اتصرفش', deposited:'اتودع في البنك', under_collection:'تحت التحصيل', cleared:'اتصرف خلاص', paid:'اتصرف خلاص', cashed:'اتصرف خلاص', bounced:'رجع (بدون رصيد)', cancelled:'ملغي' };
@@ -798,7 +798,7 @@ function accountBalance(id){
 function partyBalance(id){
   if (typeof L().partyBalance==='function'){ try{ return num(L().partyBalance(S,id)); }catch(e){} }
   const p = partyById(id); if(!p) return 0;
-  let bal = (p.kind==='client'||p.kind==='other') ? num(p.openingBalance) : -num(p.openingBalance);
+  let bal = (p.kind==='client'||p.kind==='employee'||p.kind==='worker') ? num(p.openingBalance) : -num(p.openingBalance);
   txs().forEach(t=>{ (t.allocations||[]).forEach(al=>{
     if(al.partyId!==id) return;
     if(t.kind==='receipt') bal -= num(al.amount);
@@ -827,7 +827,7 @@ function projectSummary(id){
   const plannedCost = budgets().filter(b=>b.projectId===id).reduce((s,b)=>s+num(b.planned),0);
   const contractValue = num(pr.contractValue);
   return { paid, owed, received, remaining:contractValue-received, contractValue,
-           plannedCost, actualCost:paid, expectedProfit:contractValue-(plannedCost||paid) };
+           plannedCost, actualCost:paid, expectedProfit:contractValue-Math.max(plannedCost,paid) };
 }
 function statementFor(type,id){
   // كشف Logic الرسمي كائن فيه rows/opening/closing — رصيد آخر صف فيه
@@ -965,13 +965,14 @@ function totalOwedToMe(){ return homeTotalsUi().owedToMe; }
 function totalIOwe(){ return homeTotalsUi().iOwe; }
 function allocationNatureUi(kind,al){
   if(al&&al.billingId) return 'account';
-  if(al&&(al.nature==='direct'||al.nature==='account')) return al.nature;
+  if(al&&(al.nature==='direct'||al.nature==='account'||al.nature==='tax'||al.taxSettlement)) return al.taxSettlement?'tax':al.nature;
   if(typeof L().allocationNature==='function'){
     try{ return L().allocationNature(S,{kind:kind,category:(al&&al.category)||''},al||{}); }catch(e){}
   }
   return 'account';
 }
 function allocationNatureLabel(kind,nature){
+  if(nature==='tax') return kind==='receipt'?'استرداد / تسوية ضرائب مستحقة':'سداد ضرائب مستحقة';
   if(nature==='direct') return kind==='receipt'?'إيراد مباشر خلص':'مصروف مباشر خلص';
   return 'دفعة تحت الحساب / سداد مستحق';
 }
@@ -1004,7 +1005,16 @@ async function apiCall(action,data){
   }
 }
 async function save(action,data,successMsg){
-  const r=await apiCall(action,data);
+  let r=await apiCall(action,data);
+  if(r&&r.ok===false&&r.requiresConfirmation&&data&&data.tx&&!data.tx.confirmOverdraft){
+    const warnings=(r.warnings||[]).map(w=>esc(w)).join('<br>');
+    const ok=await confirmBox('تنبيه: الحساب هيبقى بالسالب',
+      '<div class="confirm-sentence">'+warnings+'<br>لو ده سحب على المكشوف مقصود كمّل، ولو غلطة ارجع عدّل الحساب أو المبلغ.</div>',
+      'أيوه، ده مقصود — احفظ','red');
+    if(!ok) return null;
+    const retry=Object.assign({},data,{tx:Object.assign({},data.tx,{confirmOverdraft:true})});
+    r=await apiCall(action,retry);
+  }
   if(r&&r.ok===false){ const scope=CURRENT_SUBMIT_FORM&&CURRENT_SUBMIT_FORM.form&&CURRENT_SUBMIT_FORM.form.isConnected?CURRENT_SUBMIT_FORM.form:null; if(!focusValidationError(r.error,scope)) toast(r.error||'حصلت مشكلة، حاول تاني','error'); return null; }
   if(successMsg) toast(successMsg,'success');
   if(['saveProject','saveParty','saveAccount','saveBilling','saveCheck','saveAdvance',
@@ -2072,6 +2082,10 @@ function statementHTML(type,id,title){
   if(type==='party') official=partyBalance(id);
   else if(type==='project'&&typeof L().projectBalance==='function') official=num(L().projectBalance(S,id));
   else if(type==='account') official=accountBalance(id);
+  if(st.accruals&&st.accruals.length)
+    h+='<div class="alert amber">'+icon('alert')+'<span><b>مستحقات لسه ما اترحلتش بسند:</b> '
+      +st.accruals.map(a=>esc(a.label)+' <b>'+money(a.amount)+'</b>').join('، ')
+      +'<br>الرصيد بعد المستحقات دي: <b>'+money(st.closingWithAccruals)+'</b> — الرصيد الرسمي فوق من غيرها لحد ما تترحل.</span></div>';
   if(official!=null&&Math.abs(num(official)-last)>=0.005)
     h+='<div class="alert amber">'+icon('alert')+'<span>تنبيه: رصيد الكشف ده (<b>'+money(last)+'</b>) لا يساوي الرصيد الرسمي (<b>'+money(official)+'</b>) — غالبًا فيه بيانات قديمة محتاجة مراجعة.</span></div>';
   if(!(st.rows||[]).length) return h+emptyState('لسه مفيش حركات هنا');
@@ -4049,7 +4063,7 @@ function voucherDraftFromTx(t){
     category:t.category||(t.kind==='receipt'?'مستخلص':'مواد بناء'),
     allocations:(t.allocations&&t.allocations.length?t.allocations:[{}]).map(a=>({
       partyId:a.partyId||'',projectId:a.projectId||'',billingId:a.billingId||'',
-      category:a.category||'',nature:allocationNatureUi(t.kind,a),
+      category:a.category||'',nature:allocationNatureUi(t.kind,a),taxType:a.taxType||'',taxAccountCode:a.taxAccountCode||'',
       amount:a.amount==null?'':a.amount,
       showAllProjects:true,showAllParties:true})),
     lines:(t.lines&&t.lines.length?t.lines:[{}]).map(l=>{
@@ -4156,8 +4170,13 @@ function allocRow(al,i,isReceipt){
     +'<div class="field"><label>دي طبيعتها إيه؟</label><select data-v="nature">'
     +'<option value="account"'+(allocationNatureUi(isReceipt?'receipt':'payment',al)==='account'?' selected':'')+'>دفعة تحت الحساب / سداد مستحق</option>'
     +'<option value="direct"'+(allocationNatureUi(isReceipt?'receipt':'payment',al)==='direct'?' selected':'')+'>'
-    +(isReceipt?'إيراد مباشر خلص':'مصروف مباشر خلص')+'</option></select>'
-    +'<div class="hint">المباشر لا يسيب رصيد على الجهة؛ تحت الحساب يتخصم من مستخلص/فاتورة بعدين</div></div>'
+    +(isReceipt?'إيراد مباشر خلص':'مصروف مباشر خلص')+'</option>'
+    +'<option value="tax"'+(allocationNatureUi(isReceipt?'receipt':'payment',al)==='tax'?' selected':'')+'>'
+    +(isReceipt?'استرداد / تسوية ضرائب مستحقة':'سداد ضرائب مستحقة')+'</option></select>'
+    +'<div class="hint">المباشر لا يسيب رصيد على الجهة؛ تحت الحساب يتخصم من مستخلص/فاتورة بعدين؛ سداد الضرائب بيقفل المستحق الضريبي ومش محتاج جهة أو مشروع</div></div>'
+    +'<div class="field"><label>نوع الضريبة (لو سداد ضرائب)</label><select data-v="taxType">'
+    +options([{id:'vat',name:'قيمة مضافة'},{id:'schedule',name:'ضريبة جدول'},{id:'withholding',name:'خصم أرباح تجارية وصناعية'},{id:'prepaid',name:'مخصومة مقدمًا / تحت حساب الضريبة'}],al.taxType||'vat')
+    +'</select></div>'
     +'<div class="field"><label>المبلغ (جنيه)</label>'
     +'<input data-v="amount" type="number" step="0.01" min="0" value="'+esc(al.amount)+'" placeholder="0"></div>'
     +'<button type="button" class="btn-remove" data-act="del-alloc" data-row="'+i+'" title="حذف السطر">✕</button></div>';
@@ -4276,7 +4295,7 @@ function syncVoucherDraft(){
     projectId:$('[data-v="projectId"]',row).value,
     billingId:(($('[data-v="billingId"]',row)||{}).value||''),
     category:$('[data-v="category"]',row).value,
-    nature:(($('[data-v="nature"]',row)||{}).value||'account'),
+    nature:(($('[data-v="nature"]',row)||{}).value||'account'),taxType:(($('[data-v="taxType"]',row)||{}).value||''),
     amount:$('[data-v="amount"]',row).value }));
   VD.lines=$$('[data-line-row]').map(row=>({
     place:(($('[data-v="place"]',row)||{}).value||''),
@@ -4390,6 +4409,7 @@ AFTER.voucher=function(){
         const rowIdx=VD.allocations.indexOf(a);
         const linked=a.billingId?billings().find(b=>b.id===a.billingId):null;
         const goodsReceipt=!!(linked&&linked.source==='goods_receipt');
+        if(a.nature==='tax') continue;
         if(!a.partyId) return fieldError(f,'[data-alloc-row="'+rowIdx+'"] [data-v="partyId"]',
           'حقل «'+(isReceipt?'استلمت من مين؟':'دفعت لمين؟')+'» في السطر '+(rowIdx+1)+' مطلوب — اختار الجهة');
         if(!a.projectId&&!goodsReceipt) return fieldError(f,'[data-alloc-row="'+rowIdx+'"] [data-v="projectId"]',
@@ -4422,9 +4442,13 @@ AFTER.voucher=function(){
       category:VD.category,
       lines:lines.map(l=>({accountId:l.accountId,method:l.method,amount:num(l.amount),
         fxRate:num(l.fxRate)>0?num(l.fxRate):undefined,ref:l.ref.trim()})),
-      allocations:allocs.map(a=>({partyId:a.partyId||null,projectId:a.projectId||null,
-        billingId:a.billingId||null,category:a.category||VD.category,
-        nature:a.billingId?'account':(a.nature==='direct'?'direct':'account'),
+      allocations:allocs.map(a=>({partyId:a.nature==='tax'?null:(a.partyId||null),
+        projectId:a.nature==='tax'?(a.projectId||null):(a.projectId||null),
+        billingId:a.nature==='tax'?null:(a.billingId||null),
+        category:a.nature==='tax'?'سداد ضرائب مستحقة':(a.category||VD.category),
+        nature:a.billingId&&a.nature!=='tax'?'account':(a.nature==='direct'||a.nature==='tax'?a.nature:'account'),
+        taxType:a.nature==='tax'?(a.taxType||'vat'):undefined,
+        taxSettlement:a.nature==='tax'?true:undefined,
         amount:num(a.amount)})),
       cancelled:false };
     const attInput=$('#voucher-attachment');
@@ -5194,17 +5218,23 @@ VIEWS.billings=function(params){
           'خامات سلّمناها للمقاول وبتتخصم من مستحقه')
       +'</div>';
   }
-  const effRetPct=num(b.retentionPct)||num(proj&&proj.retentionPct);
+  const effRetPct=b.retentionPct!=null&&b.retentionPct!==''?b.retentionPct:(kind==='supplier_invoice'?'':(proj&&proj.retentionPct!=null?proj.retentionPct:''));
   formHtml+='<div class="form-grid" style="margin-top:18px">'
     +field('القيمة الإجمالية (جنيه)',inp('gross',b.gross,'number','step="0.01" min="0" data-calc="1"'),
         hasBoq?'بتتحسب من البنود المنفذة فوق':kind==='contractor_cert'?'من البنود أو نسبة الإنجاز أو اكتبها مباشرة':'')
     +field('نسبة احتجاز الضمان %',inp('retentionPct',effRetPct||'','number','step="0.01" min="0" max="100" data-calc="1"'),
-        proj&&num(proj.retentionPct)?'نسبة المشروع '+fmtPct(proj.retentionPct)+'%':'')
+        kind==='supplier_invoice'?'فاتورة المورد من غير احتجاز إلا لو كتبت نسبة بنفسك — صفر يعني صفر':(proj&&num(proj.retentionPct)?'سيبها فاضية عشان تاخد نسبة المشروع '+fmtPct(proj.retentionPct)+'%، واكتب صفر لو مفيش احتجاز':'اكتب صفر لو مفيش احتجاز'))
     +field('احتجاز ضمان (جنيه)',inp('retention',b.retention||0,'number','step="0.01" min="0" data-calc="1"'),
         'بيتحسب من النسبة، ويفضل مستحق لحد الاسترداد')
     +field('ضرائب مخصومة (جنيه)',inp('taxWithheld',b.taxWithheld||0,'number','step="0.01" min="0" data-calc="1"'),
         'خصم أرباح تجارية '+fmtPct(rates.withholding)+'% / جدول '+fmtPct(rates.schedule)+'%')
     +field('ضريبة قيمة مضافة (جنيه)',inp('vat',b.vat||0,'number','step="0.01" min="0" data-calc="1"'),'النسبة الحالية '+fmtPct(rates.vat)+'%')
+    +field('نوع الضريبة المخصومة',sel('taxType',options([
+        {id:'withholding',name:'خصم أرباح تجارية وصناعية'},
+        {id:'schedule',name:'ضريبة جدول'},
+        {id:'vat',name:'قيمة مضافة مخصومة'},
+        {id:'prepaid',name:'مخصومة مقدمًا / تحت حساب الضريبة'}],b.taxType||'withholding')),
+        'بيحدد حساب الضريبة المستحقة اللي هيتقفل لما تسددها')
     +field('الصافي المستحق (جنيه)',inp('net',b.net,'number','step="0.01" data-calc="net" readonly'),
         'إجمالي − احتجاز − خصومات − ضرائب + قيمة مضافة')
     +'<div class="field"><label>اللي اتدفع منه</label><div class="hint">بيتحسب لوحده من السندات المرتبطة بالمستخلص. المدفوع الحالي: <b>'+money(billingPaid(b))+'</b> — المتبقي: <b>'+money(billingRemaining(b))+'</b></div></div>'
@@ -5224,11 +5254,12 @@ function captureBillingDraft(){
   const f=$('#billing-form'); if(!f) return editItem.billing||{};
   const fd=new FormData(f);
   const draft=Object.assign({},editItem.billing||{});
-  ['kind','partyId','projectId','number','date','dueDate','status','description'].forEach(k=>{
+  ['kind','partyId','projectId','number','date','dueDate','status','description','taxType'].forEach(k=>{
     draft[k]=fd.get(k); });
-  ['gross','retention','retentionPct','taxWithheld','vat','net','penalty',
+  ['gross','retention','taxWithheld','vat','net','penalty',
    'materialsDeduction','subContractValue','progressPct'].forEach(k=>{
     if(fd.get(k)!=null&&fd.get(k)!=='') draft[k]=num(fd.get(k)); });
+  draft.retentionPct=(fd.get('retentionPct')==null||fd.get('retentionPct')==='')?undefined:num(fd.get('retentionPct'));
   draft.projectId=draft.projectId||null;
   // أسطر بنود العميل
   const lines=[];
@@ -5265,14 +5296,18 @@ AFTER.billings=function(){
       prog.rows.forEach(r=>{
         const inpEl=f['certQty_'+r.id];
         const q=inpEl?num(inpEl.value):0;
-        gross+=q*r.unitPrice;
+        gross+=(typeof L().boqExecutedValue==='function')
+          ?Math.max(0,L().boqExecutedValue(r,num(r.executedQty)+q)-L().boqExecutedValue(r,num(r.executedQty)))
+          :q*r.unitPrice;
         const cum=$('[data-cert-cum="'+r.id+'"]',f);
         const rem=$('[data-cert-rem="'+r.id+'"]',f);
         const val=$('[data-cert-val="'+r.id+'"]',f);
         if(cum) cum.textContent=qtyFmt(r.executedQty+q);
         if(rem){ rem.textContent=qtyFmt(r.remainingQty-q);
           rem.style.color=(r.remainingQty-q)<-0.0005?'var(--red-dark)':''; }
-        if(val) val.textContent=fmt(q*r.unitPrice);
+        if(val) val.textContent=fmt((typeof L().boqExecutedValue==='function')
+          ?Math.max(0,L().boqExecutedValue(r,num(r.executedQty)+q)-L().boqExecutedValue(r,num(r.executedQty)))
+          :q*r.unitPrice);
       });
       f.gross.value=gross.toFixed(2);
     }else if(kind==='contractor_cert'){
@@ -5312,7 +5347,7 @@ AFTER.billings=function(){
       paid:(b.id?billingPaid(b):0), /* حفظ مشتق من Logic، مش عرض paid خام */
       penalty:num(draft.penalty),materialsDeduction:num(draft.materialsDeduction),
       subContractValue:num(draft.subContractValue),progressPct:num(draft.progressPct),
-      retentionPct:num(draft.retentionPct)});
+      retentionPct:draft.retentionPct,retention:draft.retentionPct===0?0:num(draft.retention),taxType:draft.taxType||'withholding'});
     if(!item.partyId) return fieldError(f,'[name="partyId"]','حقل «الجهة» مطلوب — اختار الجهة الأول');
     if(!item.date) return fieldError(f,'[name="date"]','حقل «التاريخ» مطلوب — اختار تاريخ المستخلص / الفاتورة');
     if(!(num(item.gross)>0)) return fieldError(f,'[name="gross"]','حقل «القيمة الإجمالية» لازم يكون أكبر من صفر');
@@ -5416,13 +5451,13 @@ async function postCheckFlow(id){
 async function postLaborFlow(id){
   const r0=laborRows().find(x=>x.id===id);
   if(!r0) return;
-  const net=(typeof L().laborNet==='function')?num(L().laborNet(r0))
+  const net=(typeof L().laborNet==='function')?num(L().laborNet(r0,S))
     :num(r0.workers)*num(r0.dailyWage)-num(r0.advances);
   const pick=await pickAccountModal('اعتماد ودفع يومية العمال',
     'هتدفع <b>'+money(net)+'</b> صافي يومية '+fmtDateShort(r0.date)
     +(r0.projectId?' لمشروع <b>'+esc(projectName(r0.projectId))+'</b>':'')
     +' ('+fmtCount(r0.workers)+' عامل × '+moneyPlain(r0.dailyWage)
-    +(num(r0.advances)>0?' − سلف '+moneyPlain(r0.advances):'')+')'
+    +((Math.max(num(r0.advances),typeof L().laborDeductionPiasters==='function'?L().laborDeductionPiasters(S,r0)/100:0)>0)?' − سلف / خصم عهدة '+moneyPlain(Math.max(num(r0.advances),typeof L().laborDeductionPiasters==='function'?L().laborDeductionPiasters(S,r0)/100:0)):'')+')'
     +'<br>هيتخصم من الحساب اللي تختاره ويتسجل مصروف أجور على المشروع.');
   if(!pick) return;
   const r=await save('postLabor',{id:id,accountId:pick.accountId,date:pick.date},
@@ -5432,8 +5467,12 @@ async function postLaborFlow(id){
 async function postRecurringFlow(id){
   const x=recurring().find(r=>r.id===id);
   if(!x) return;
+  const info=(typeof L().recurringDueInfo==='function')?L().recurringDueInfo(S,x,todayISO()):null;
+  const dueAmount=info&&info.amountDue!=null?num(info.amountDue):num(x.amount);
   const pick=await pickAccountModal('ترحيل المصروف المتكرر',
-    'هتدفع <b>'+money(x.amount)+'</b> قيمة «'+esc(x.name)+'» عن شهر '+thisMonth()
+    'هتدفع <b>'+money(dueAmount)+'</b> قيمة «'+esc(x.name)+'»'
+    +(info&&info.count>1?' عن '+fmtCount(info.count)+' شهور مستحقة ('+esc((info.periodKeys||[]).join('، '))+')'
+      :' عن شهر '+((info&&info.periodKey)||thisMonth()))
     +(x.projectId?' على مشروع <b>'+esc(projectName(x.projectId))+'</b>':' (مصروف عام)')
     +'<br>هيتسجل سند صرف فعلي، ومش هيتكرر لنفس الشهر تاني.');
   if(!pick) return;
@@ -5489,7 +5528,7 @@ VIEWS.checks=function(params){
     +field('المبلغ (جنيه)',inp('amount',c.amount,'number','step="0.01" min="0" required'))
     +field('تاريخ الإصدار',inp('issueDate',c.issueDate||todayISO(),'date'))
     +field('تاريخ الاستحقاق',inp('dueDate',c.dueDate,'date','required'),'اليوم اللي يتصرف فيه')
-    +field('الحالة',sel('status',options(Object.keys(CHECK_STATUS).map(id=>({id:id,name:CHECK_STATUS[id]})),c.status||'pending')))
+    +field('الحالة',sel('status',options(['pending','deposited','under_collection','bounced','cancelled'].concat(c.status==='cleared'?['cleared']:[]).map(id=>({id:id,name:CHECK_STATUS[id]})),c.status||'pending')),'التحصيل / الصرف الفعلي من زر «تحصيل وترحيل» أو «صرف وترحيل» عشان الفلوس تتحرك')
     +field('حساب الإيداع / الصرف',sel('accountId',options(accounts(),c.accountId,null,'— لسه ما اتحددش —')))
     +field('مرتبط بمستخلص / فاتورة؟ (اختياري)',
       sel('billingId',checkBillingOptions(c.direction||'in',c.partyId,c.projectId,
@@ -5528,7 +5567,7 @@ VIEWS.checks=function(params){
         +(posted?' '+statusBadge('اترحّل ✓ '+(posted.voucherNo||''),'green')
           :x.status==='cleared'?' '+statusBadge('اتصرف من غير ترحيل','amber'):'')+'</td>'
         +'<td><select data-check-status="'+esc(x.id)+'" style="padding:8px;border:2px solid var(--line);border-radius:10px">'
-        +options(Object.keys(CHECK_STATUS).map(id=>({id:id,name:CHECK_STATUS[id]})),x.status)+'</select></td>'
+        +options(['pending','deposited','under_collection','cleared','bounced','cancelled'].map(id=>({id:id,name:CHECK_STATUS[id]})),x.status)+'</select></td>'
         +'<td><div class="actions" style="margin:0">'
         +(canPost?'<button class="btn small-btn" data-act="post-check" data-id="'+esc(x.id)+'">'
           +(x.direction==='in'?'تحصيل وترحيل':'صرف وترحيل')+'</button>':'')
@@ -5875,7 +5914,7 @@ VIEWS.treasury=function(params){
   h+='<form id="cash-count-form" class="card"><h2>'
     +(cc.id?'تعديل عدّ فئات الخزينة':'عدّ فئات الخزينة والمصروفات')+'</h2>'
     +'<input type="hidden" name="id" value="'+esc(cc.id||'')+'">'
-    +'<p class="muted">عدّ الفلوس اللي في الخزينة فعلاً فئة فئة، والبرنامج هيقارنها برصيده ويقولك مطابق ولا عجز ولا زيادة.</p>'
+    +'<p class="muted">عدّ الفلوس اللي في الخزينة فعلاً فئة فئة، والبرنامج هيقارنها برصيده في تاريخ العدّ ويقولك مطابق ولا عجز ولا زيادة. حفظ العدّ بيسجل الفرق للمقارنة بس ومش بيعمل سند تسوية لوحده.</p>'
     +'<div class="form-grid">'
     +field('الخزينة / الحساب','<select name="accountId" id="count-account">'
         +options(cashAccs,accId,a=>a.name+' — رصيد البرنامج '+moneyPlain(accountBalance(a.id)))+'</select>')
@@ -5887,7 +5926,7 @@ VIEWS.treasury=function(params){
     +'</div><div id="count-verdict"></div>'
     +'<div class="form-grid">'+field('ملحوظة',inp('note',cc.note||'','text','placeholder="مثال: عدّ نهاية اليوم — أمين الخزينة: ..."'))+'</div>'
     +'<div class="actions"><button class="btn big-btn" type="submit">'+icon('check')+' '
-    +(cc.id?'حفظ تعديل العدّ':'ترحيل العدّ وحفظه')+'</button>'
+    +(cc.id?'حفظ تعديل العدّ':'حفظ العدّ والمقارنة')+'</button>'
     +(cc.id?'<button class="btn gray" type="button" data-act="cancel-edit">إلغاء التعديل</button>':'')
     +'</div>'
     +'</form>';
@@ -5929,7 +5968,9 @@ AFTER.treasury=function(params){
   if(f){
     const paint=()=>{
       const accId=f.accountId.value;
-      const book=accountBalance(accId);
+      const book=(typeof L().accountStatement==='function')
+        ?num(L().accountStatement(S,accId,{to:f.date.value||todayISO()}).closing)
+        :accountBalance(accId);
       const counted=countedTotal(f).total;
       const diff=counted-book;
       const box=$('#count-verdict');
@@ -5947,12 +5988,14 @@ AFTER.treasury=function(params){
     f.addEventListener('submit',async e=>{
       e.preventDefault();
       const accId=f.accountId.value;
-      const book=accountBalance(accId);
+      const book=(typeof L().accountStatement==='function')
+        ?num(L().accountStatement(S,accId,{to:f.date.value||todayISO()}).closing)
+        :accountBalance(accId);
       const c=countedTotal(f);
       const item={ id:f.id.value||uid('cnt'), date:f.date.value, accountId:accId,
         denominations:c.denominations, bookBalance:book, counted:c.total,
         diff:c.total-book, note:f.note.value.trim() };
-      if(await save('saveCashCount',{item:item},f.id.value?'اتحفظ تعديل العدّ ✓':'اترحّل العدّ واتحفظ ✓')){ editItem={}; render(); }
+      if(await save('saveCashCount',{item:item},f.id.value?'اتحفظ تعديل العدّ ✓':'اتحفظ العدّ — الفرق متسجل للمقارنة ومش بيتحرك من الخزينة لوحده ✓')){ editItem={}; render(); }
     });
   }
 };
@@ -6401,9 +6444,9 @@ VIEWS.guarantees=function(){
   const retSum=retentionSummaryOf({});
   let h='<div class="grid grid-3">'
     +'<div class="stat-mini blue"><div class="label">إجمالي خطابات الضمان</div><div class="value">'
-    +money(rows.reduce((s,r)=>s+num(r.amount),0))+'</div></div>'
+    +money(rows.filter(r=>typeof L().isGuaranteeActive!=='function'||L().isGuaranteeActive(r)).reduce((s,r)=>s+num(r.amount),0))+'</div><div class="hint">السارية بس</div></div>'
     +'<div class="stat-mini amber"><div class="label">غطاء محجوز في البنوك</div><div class="value">'
-    +money(rows.reduce((s,r)=>s+num(r.cover),0))+'</div></div>'
+    +money(rows.filter(r=>typeof L().isGuaranteeActive!=='function'||L().isGuaranteeActive(r)).reduce((s,r)=>s+num(typeof L().guaranteeCoverOf==='function'?L().guaranteeCoverOf(r):r.cover),0))+'</div><div class="hint">السارية بس</div></div>'
     +'<div class="stat-mini green"><div class="label">احتجاز باقي لينا عند العملاء</div><div class="value">'
     +money(retSum.client.remaining)+'</div><div class="hint">المحتجَز '+money(retSum.client.held)
     +' — المسترد '+money(retSum.client.released)+'</div></div>'
@@ -6416,12 +6459,17 @@ VIEWS.guarantees=function(){
     +field('المشروع',sel('projectId',options(dropdownProjects(g.projectId),g.projectId,null,'— اختار المشروع —')))
     +field('البنك',inp('bankName',g.bankName))
     +field('قيمة الخطاب (جنيه)',inp('amount',g.amount,'number','step="0.01" min="0" required'))
-    +field('الغطاء النقدي (جنيه)',inp('cover',g.cover||0,'number','step="0.01" min="0"'),'الفلوس المحجوزة في البنك قصاد الخطاب')
+    +field('الغطاء النقدي (جنيه)',inp('cover',(typeof L().guaranteeCoverOf==='function'?L().guaranteeCoverOf(g):g.cover)||0,'number','step="0.01" min="0"'),'الفلوس المحجوزة في البنك قصاد الخطاب')
     +field('المصاريف والعمولة (جنيه)',inp('commission',g.commission||0,'number','step="0.01" min="0"'))
     +field('تاريخ الإصدار',inp('issueDate',g.issueDate,'date'))
     +field('تاريخ الانتهاء',inp('expiryDate',g.expiryDate,'date','required'))
     +field('لصالح / جهة مرتبطة',sel('partyId',options(dropdownParties(g.partyId),g.partyId,p=>partyOptionLabel(p),'— من غير جهة —')))
-    +field('الحالة',sel('status',options(['ساري','منتهي','مفرج عنه','مصادر'],g.status||'ساري')))
+    +field('الحالة',sel('status',options(['ساري','منتهي','مفرج عنه','مصادر','ملغي'],g.status||'ساري')))
+    +field('حساب خصم الغطاء والعمولة',sel('accountId',options(accounts().filter(a=>a.active!==false||a.id===g.accountId),g.accountId,null,'— لسه ما اتخصمش —')),
+        'اختاره بس لو الغطاء والعمولة اتخصموا فعلًا من الحساب ده')
+    +'<div class="check-line"><input type="checkbox" name="guaranteeCashPosted" '+(g.guaranteeCashPosted?'checked':'')+'><span>الغطاء والعمولة اتخصموا فعلًا من الحساب المختار</span></div>'
+    +field('تاريخ الإفراج / المصادرة / الإلغاء',inp('releaseDate',g.releaseDate||g.statusDate||'','date'),
+        'لو الحالة مفرج عنه أو ملغي، الغطاء بيرجع للحساب في التاريخ ده')
     +field('ملحوظات',inp('notes',g.notes))
     +'</div><div class="actions"><button class="btn" type="submit">'+icon('check')+' حفظ</button>'
     +(g.id?'<button class="btn gray" type="button" data-act="cancel-edit">إلغاء التعديل</button>':'')
@@ -6435,10 +6483,13 @@ VIEWS.guarantees=function(){
       const days=r.expiryDate?daysBetween(todayISO(),r.expiryDate):999;
       return '<tr><td>'+statusBadge(r.kind||'ضمان','blue')+'</td>'
         +'<td><b>'+esc(projectName(r.projectId))+'</b></td><td>'+esc(r.bankName||'—')+'</td>'
-        +'<td class="amt">'+fmt(r.amount)+'</td><td class="amt">'+fmt(r.cover)+'</td>'
+        +'<td class="amt">'+fmt(r.amount)+'</td><td class="amt">'+fmt(typeof L().guaranteeCoverOf==='function'?L().guaranteeCoverOf(r):r.cover)+'</td>'
         +'<td class="amt">'+fmt(r.commission)+'</td><td>'+fmtDateShort(r.expiryDate)+'</td>'
-        +'<td>'+(days<0?statusBadge('انتهى','gray'):days<=30?statusBadge('هينتهي خلال '+fmtCount(days)+' يوم','red')
-                :statusBadge('ساري','green'))+'</td>'
+        +'<td>'+statusBadge(r.status||'ساري',r.status==='مصادر'?'red':(r.status==='مفرج عنه'||r.status==='ملغي'||r.status==='منتهي')?'gray':'green')
+        +(r.guaranteeCashPosted?' '+statusBadge('الغطاء مخصوم من '+(r.accountId?accountName(r.accountId):'حساب'),'blue')
+          :' '+statusBadge('الغطاء لسه ما اتخصمش','amber'))
+        +((typeof L().isGuaranteeActive!=='function'||L().isGuaranteeActive(r))&&days<0?' '+statusBadge('انتهى','gray')
+          :(typeof L().isGuaranteeActive!=='function'||L().isGuaranteeActive(r))&&days<=30?' '+statusBadge('هينتهي خلال '+fmtCount(days)+' يوم','red'):'')+'</td>'
         +'<td><button class="btn gray small-btn" data-act="edit" data-what="guarantee" data-id="'+esc(r.id)+'">تعديل</button></td></tr>';
     }).join('')+'</tbody></table></div>';
   h+='</div>'+retentionReleaseForm(null)
@@ -6465,6 +6516,9 @@ AFTER.guarantees=function(){
       cover:num(fd.get('cover')), commission:num(fd.get('commission')),
       issueDate:fd.get('issueDate'), expiryDate:fd.get('expiryDate'),
       partyId:fd.get('partyId')||null, status:fd.get('status'),
+      accountId:fd.get('accountId')||null,
+      guaranteeCashPosted:!!fd.get('guaranteeCashPosted'),
+      releaseDate:fd.get('releaseDate')||null,statusDate:fd.get('releaseDate')||null,
       notes:(fd.get('notes')||'').toString().trim() };
     if(await save('saveGuarantee',{item:item},'اتحفظ خطاب الضمان')){ editItem={}; render(); }
   });
@@ -6476,8 +6530,8 @@ VIEWS.recurring=function(){
   const dueList=rows.map(x=>({x:x,info:(typeof L().recurringDueInfo==='function')
       ?L().recurringDueInfo(S,x,todayISO()):null})).filter(o=>o.info&&o.info.isDue);
   let h=(dueList.length
-      ? '<div class="alert amber">'+icon('repeat')+'<span>فيه <b>'+fmtCount(dueList.length)+'</b> مصروف متكرر مستحق الشهر ده لسه ما اترحّلش بإجمالي <b>'
-        +money(dueList.reduce((s,o)=>s+num(o.x.amount),0))
+      ? '<div class="alert amber">'+icon('repeat')+'<span>فيه <b>'+fmtCount(dueList.length)+'</b> مصروف متكرر مستحق لسه ما اترحّلش (شامل الشهور اللي فاتت) بإجمالي <b>'
+        +money(dueList.reduce((s,o)=>s+num(o.info.amountDue!=null?o.info.amountDue:o.x.amount),0))
         +'</b> — دوس «رحّل مصروف الشهر» عشان يتسجل سند صرف فعلي.</span></div>' : '')
     +'<div class="stat-mini red" style="margin-bottom:22px"><div class="label">إجمالي المصروفات الثابتة كل شهر</div>'
     +'<div class="value">'+money(rows.filter(x=>x.active!==false).reduce((s,x)=>s+num(x.amount),0))+'</div></div>'
@@ -6487,7 +6541,10 @@ VIEWS.recurring=function(){
     +field('المبلغ كل شهر (جنيه)',inp('amount',r.amount,'number','step="0.01" min="0" required'))
     +field('البند',sel('category',options(payCategories(),r.category||'مصروفات إدارية')))
     +field('على مشروع',sel('projectId',options(dropdownProjects(r.projectId),r.projectId,null,'— مصروف عام —')))
-    +field('يوم الاستحقاق في الشهر',inp('dayOfMonth',r.dayOfMonth||1,'number','min="1" max="31" required'))
+    +field('يوم الاستحقاق في الشهر',inp('dayOfMonth',r.dayOfMonth||r.day||1,'number','min="1" max="31" required'))
+    +field('يبدأ من تاريخ',inp('startDate',r.startDate||(r.startPeriod?r.startPeriod+'-01':''),'date'),
+        'منه البرنامج يحسب الشهور اللي فاتت ولسه ما اتدفعتش')
+    +field('الجهة المستحقة (اختياري)',sel('partyId',options(dropdownParties(r.partyId),r.partyId,p=>partyOptionLabel(p),'— من غير جهة —')))
     +'<div class="check-line"><input type="checkbox" name="active" '+(r.active===false?'':'checked')+'><span>شغال</span></div>'
     +'</div><div class="actions"><button class="btn" type="submit">'+icon('check')+' حفظ</button>'
     +(r.id?'<button class="btn gray" type="button" data-act="cancel-edit">إلغاء التعديل</button>':'')
@@ -6503,7 +6560,8 @@ VIEWS.recurring=function(){
               ?L().recurringDueInfo(S,x,todayISO()):null;
             if(!info) return statusBadge('شغال','green');
             if(info.posted) return statusBadge('اترحّل لشهر '+info.periodKey+' ✓','green');
-            if(info.isDue) return statusBadge('مستحق من '+fmtDateShort(info.dueDate),'amber');
+            if(info.isDue) return statusBadge('مستحق '+moneyPlain(info.amountDue!=null?info.amountDue:x.amount)
+              +(info.count>1?' عن '+fmtCount(info.count)+' شهور':'')+' من '+fmtDateShort(info.dueDate),'amber');
             return statusBadge('شغال — يستحق '+fmtDateShort(info.dueDate),'green'); })())+'</td>'
       +'<td><div class="actions" style="margin:0">'
       +(()=>{ const info=(typeof L().recurringDueInfo==='function')
@@ -6524,6 +6582,9 @@ AFTER.recurring=function(){
     const item={ id:fd.get('id')||uid('rec'), name:fd.get('name').toString().trim(),
       amount:num(fd.get('amount')), category:fd.get('category'),
       projectId:fd.get('projectId')||null, dayOfMonth:num(fd.get('dayOfMonth')),
+      day:num(fd.get('dayOfMonth')), startDate:fd.get('startDate')||null,
+      startPeriod:fd.get('startDate')?String(fd.get('startDate')).slice(0,7):null,
+      partyId:fd.get('partyId')||null,
       active:!!fd.get('active') };
     if(!item.name) return fieldError(f,'[name="name"]','حقل «اسم المصروف» مطلوب — اكتبه الأول');
     if(await save('saveRecurring',{item:item},'اتحفظ المصروف المتكرر')){ editItem={}; render(); }
@@ -6611,7 +6672,7 @@ VIEWS.warehouse=function(params){
     +(mat.id?'<button class="btn gray" type="button" data-act="cancel-edit">إلغاء التعديل</button>':'')
     +'</div></form>';
 
-  const kindTabs=[['in','وارد مخزن'],['issue','صرف على مشروع'],['return','مرتجع من مشروع']];
+  const kindTabs=[['in','وارد مخزن'],['issue','صرف على مشروع'],['return','مرتجع من مشروع'],['transfer','تحويل بين مخازن'],['supplier_return','مرتجع للمورد']];
   h+='<div class="card" style="margin-top:22px"><h2>'
     +(sm.id?'تعديل حركة مخزن '+(sm.number||''):'حركة مخزن')+'</h2>'
     +(sm.id?'<p class="muted">التعديل هيحفظ نفس الحركة ونفس رقم الإذن، ومستحق المورد المرتبط هيتحدث معاها.</p>':'')
@@ -6626,9 +6687,28 @@ VIEWS.warehouse=function(params){
   if(kind==='in'){
     h+=field('سعر الوحدة (جنيه)',inp('unitPrice',sm.unitPrice||'','number','step="0.01" min="0" required placeholder="0"'))
       +field('المورد',sel('supplierId',options(suppliersList(),sm.supplierId||'',p=>partyOptionLabel(p),
-        '— من غير مورد (رصيد افتتاحي / تحويل) —')),
+        '— من غير مورد (رصيد افتتاحي) —')),
         'لو اخترت مورد هيتسجل مستحقه تلقائيًا بقيمة الوارد')
-      +field('استحقاق دفع المورد',inp('dueDate',sm.dueDate||'','date'));
+      +field('استحقاق دفع المورد',inp('dueDate',sm.dueDate||'','date'))
+      +field('ضريبة قيمة مضافة (جنيه)',inp('vat',sm.vat||0,'number','step="0.01" min="0"'))
+      +field('ضرائب مخصومة (جنيه)',inp('taxWithheld',sm.taxWithheld||0,'number','step="0.01" min="0"'))
+      +field('نوع الضريبة المخصومة',sel('taxType',options([
+          {id:'withholding',name:'خصم أرباح تجارية وصناعية'},{id:'schedule',name:'ضريبة جدول'},
+          {id:'vat',name:'قيمة مضافة مخصومة'},{id:'prepaid',name:'مخصومة مقدمًا'}],sm.taxType||'withholding')))
+      +field('نسبة احتجاز %',inp('retentionPct',sm.retentionPct==null?'':sm.retentionPct,'number','step="0.01" min="0" max="100"'),'سيبها فاضية أو صفر لو مفيش احتجاز')
+      +field('احتجاز (جنيه)',inp('retention',sm.retention||0,'number','step="0.01" min="0"'))
+      +field('غرامة / خصم (جنيه)',inp('penalty',sm.penalty||0,'number','step="0.01" min="0"'));
+  }else if(kind==='transfer'){
+    h+=field('هيتحول لمخزن إيه؟',sel('toLocationId',locationOptions(sm.toLocationId||'main')),
+        'التحويل بينقل الرصيد بس ومش بيحمل تكلفة على مشروع');
+  }else if(kind==='supplier_return'){
+    const supplierBillings=billings().filter(b=>b.kind!=='client_cert'&&b.status!=='rejected'
+      &&(!sm.supplierId||b.partyId===sm.supplierId));
+    h+=field('المورد',sel('supplierId',options(suppliersList(),sm.supplierId||'',p=>partyOptionLabel(p),'— اختار المورد —')))
+      +field('مرتبط بفاتورة / استلام (اختياري)',sel('billingId',
+        options(supplierBillings,sm.billingId||'',b=>(BILLING_KINDS[b.kind]||'مستحق')+' '+(b.number||'')+' — '+partyName(b.partyId),
+          '— من غير ربط —')),
+        'المرتجع بينقص المخزون ومستحق المورد معًا');
   }else{
     const boqOpts=boqItems().map(b=>({id:b.id,
       name:projectName(b.projectId)+' — '+b.description}));
@@ -6691,6 +6771,7 @@ VIEWS.warehouse=function(params){
         +'<td class="amt">'+qtyFmt(mv.qty)+' '+esc(m.unit||'')+'</td>'
         +'<td class="amt">'+fmt(mv.amount)+'</td>'
         +'<td>'+esc(locLabel(mv.locationId))
+        +(mv.toLocationId?' ← '+esc(locLabel(mv.toLocationId)):'')
         +(mv.projectId&&mv.kind!=='in'?' · '+esc(projectName(mv.projectId)):'')
         +(mv.supplierId?' · '+esc(partyName(mv.supplierId)):'')+'</td></tr>';
     });
@@ -6716,11 +6797,18 @@ AFTER.warehouse=function(){
       unitPrice:num(fd.get('unitPrice')),supplierId:fd.get('supplierId')||null,
       dueDate:fd.get('dueDate')||null,projectId:fd.get('projectId')||null,
       boqItemId:fd.get('boqItemId')||null,
+      toLocationId:fd.get('toLocationId')||null,billingId:fd.get('billingId')||null,
+      vat:num(fd.get('vat')),taxWithheld:num(fd.get('taxWithheld')),
+      taxType:fd.get('taxType')||undefined,
+      retentionPct:(fd.get('retentionPct')==null||fd.get('retentionPct')==='')?undefined:num(fd.get('retentionPct')),
+      retention:num(fd.get('retention')),penalty:num(fd.get('penalty')),
       responsible:(fd.get('responsible')||'').toString().trim(),
       note:(fd.get('note')||'').toString().trim()};
     const msg=item.kind==='in'?(item.supplierId
       ?'اتسجل الوارد ومستحق المورد ✓':'اتسجل وارد المخزن ✓')
       :item.kind==='issue'?'اتصرفت المواد واترحلت تكلفتها على المشروع ✓'
+      :item.kind==='transfer'?'اتحولت المواد بين المخازن من غير تكلفة مشروع ✓'
+      :item.kind==='supplier_return'?'اتسجل مرتجع المورد ونقص المخزون والمستحق معًا ✓'
       :'اتسجل مرتجع المواد ✓';
     if(await save('saveStockMove',{item:item},item.id?'اتحفظ تعديل حركة المخزن ✓':msg)){ editItem={}; render(); }
   });
@@ -6864,6 +6952,7 @@ VIEWS.purchasing=function(params){
         +'<div class="field"><label>الكمية</label><input data-v="qty" type="number" step="0.001" min="0" value="'+esc(l.qty)+'"></div>'
         +'<div class="field"><label>سعر الوحدة (جنيه)</label><input data-v="unitPrice" type="number" step="0.01" min="0" placeholder="0" value="'+esc(l.unitPrice||'')+'"></div>'
         +'</div>').join('')
+      +'<div class="check-line"><input type="checkbox" name="partialQuote" '+(quoteEdit.partialQuote?'checked':'')+'><span>ده عرض جزئي — المورد مسعّر جزء بس من بنود الطلب</span></div>'
       +'<div class="actions"><button class="btn" type="submit">'+icon('plus')+' '
       +(quoteEdit.id?'حفظ تعديل عرض السعر':'حفظ عرض السعر')+'</button>'
       +(quoteEdit.id?'<button class="btn gray" type="button" data-act="cancel-edit">إلغاء التعديل</button>':'')
@@ -6931,6 +7020,14 @@ VIEWS.purchasing=function(params){
           locationOptions(receiptEdit.locationId||selOrder.projectId||'main')))
         +field('استحقاق دفع المورد',inp('dueDate',receiptEdit.dueDate||'','date'))
         +field('استلم بواسطة',inp('receivedBy',receiptEdit.receivedBy||'','text','placeholder="أمين المخزن"'))
+        +field('ضريبة قيمة مضافة (جنيه)',inp('vat',receiptEdit.vat||0,'number','step="0.01" min="0"'))
+        +field('ضرائب مخصومة (جنيه)',inp('taxWithheld',receiptEdit.taxWithheld||0,'number','step="0.01" min="0"'))
+        +field('نوع الضريبة المخصومة',sel('taxType',options([
+            {id:'withholding',name:'خصم أرباح تجارية وصناعية'},{id:'schedule',name:'ضريبة جدول'},
+            {id:'vat',name:'قيمة مضافة مخصومة'},{id:'prepaid',name:'مخصومة مقدمًا'}],receiptEdit.taxType||'withholding')))
+        +field('نسبة احتجاز %',inp('retentionPct',receiptEdit.retentionPct==null?'':receiptEdit.retentionPct,'number','step="0.01" min="0" max="100"'),'سيبها فاضية أو صفر لو مفيش احتجاز')
+        +field('احتجاز (جنيه)',inp('retention',receiptEdit.retention||0,'number','step="0.01" min="0"'))
+        +field('غرامة / خصم (جنيه)',inp('penalty',receiptEdit.penalty||0,'number','step="0.01" min="0"'))
         +'</div>'
         +receiptLines.map(l=>'<div class="dyn-row alloc" data-receipt-line>'
           +'<input type="hidden" data-v="materialId" value="'+esc(l.materialId||'')+'">'
@@ -7004,7 +7101,7 @@ AFTER.purchasing=function(){
       unitPrice:num(($('[data-v="unitPrice"]',row)||{}).value)}));
     const item={id:fd.get('id')||undefined,requestId:fd.get('requestId'),supplierId:fd.get('supplierId'),
       date:fd.get('date'),validUntil:fd.get('validUntil')||null,
-      deliveryDays:num(fd.get('deliveryDays')),status:fd.get('status')||'received',lines:lines};
+      deliveryDays:num(fd.get('deliveryDays')),status:fd.get('status')||'received',partialQuote:!!fd.get('partialQuote'),lines:lines};
     if(await save('saveQuotation',{item:item},
         item.id?'اتحفظ تعديل عرض السعر ✓':'اتحفظ عرض السعر ✓')){ editItem={}; render(); }
   });
@@ -7039,7 +7136,11 @@ AFTER.purchasing=function(){
       .filter(l=>l.qty>0);
     const item={id:fd.get('id')||undefined,orderId:fd.get('orderId'),date:fd.get('date'),
       locationId:fd.get('locationId'),dueDate:fd.get('dueDate')||null,
-      receivedBy:fd.get('receivedBy').toString().trim(),lines:lines};
+      receivedBy:fd.get('receivedBy').toString().trim(),lines:lines,
+      vat:num(fd.get('vat')),taxWithheld:num(fd.get('taxWithheld')),
+      taxType:fd.get('taxType')||undefined,
+      retentionPct:(fd.get('retentionPct')==null||fd.get('retentionPct')==='')?undefined:num(fd.get('retentionPct')),
+      retention:num(fd.get('retention')),penalty:num(fd.get('penalty'))};
     if(await save('saveGoodsReceipt',{item:item},
       item.id?'اتحفظ تعديل الاستلام: المخزن ومستحق المورد اتحدثوا ✓'
         :'اتسجل الاستلام: المواد دخلت المخزن ومستحق المورد اتسجل ✓')){
@@ -7201,7 +7302,7 @@ VIEWS.accountant=function(params){
     const chart=effectiveChartUi();
     const code=params.ledgerCode||'1010';
     const led=(typeof L().accountLedger==='function')
-      ?L().accountLedger(S,code):{rows:[],balance:0,account:code};
+      ?L().accountLedger(S,code,{from:params.ledgerFrom||'',to:params.ledgerTo||''}):{rows:[],balance:0,account:code};
     h+='<div class="card">'+printHead('كشف حساب محاسبي')+'<h2>كشف حساب محاسبي</h2>'
       +'<p class="muted">كل قيود حساب من دليل الحسابات بالرصيد الجاري — شامل الافتتاحي والعكسي.</p>'
       +'<form id="ledger-form" class="filter-bar"><div class="field" style="min-width:280px"><label>الحساب</label>'
@@ -7210,8 +7311,7 @@ VIEWS.accountant=function(params){
       +'<div class="field"><label>لحد تاريخ</label><input name="to" type="date" value="'+esc(params.ledgerTo||'')+'"></div>'
       +'<button class="btn" type="submit">اعرض</button>'
       +printButtonHtml(viewSection(view.name,view.params||{}),'طباعة','')+'</form>';
-    const ledRows=led.rows.filter(r=>(!params.ledgerFrom||r.date>=params.ledgerFrom)
-      &&(!params.ledgerTo||r.date<=params.ledgerTo));
+    const ledRows=led.rows;
     if(!ledRows.length) h+=emptyState('لسه مفيش قيود على الحساب ده في الفترة دي');
     else h+='<div class="table-wrap"><table><thead><tr><th>التاريخ</th><th>رقم الإذن</th><th>البيان</th>'
       +'<th class="amt">مدين</th><th class="amt">دائن</th><th class="amt">الرصيد</th></tr></thead><tbody>'
@@ -7223,8 +7323,10 @@ VIEWS.accountant=function(params){
         +'<td class="amt">'+(num(r.debit)?fmt(r.debit):'—')+'</td>'
         +'<td class="amt">'+(num(r.credit)?fmt(r.credit):'—')+'</td>'
         +'<td class="amt"><b>'+fmt(r.balance)+'</b></td></tr>').join('')
-      +'<tr class="total"><td colspan="5">الرصيد الحالي — '+esc(led.account)+'</td>'
-      +'<td class="amt">'+fmt(led.balance)+'</td></tr></tbody></table></div>';
+      +'<tr class="total"><td colspan="5">رصيد آخر الفترة — '+esc(led.account)+'</td>'
+      +'<td class="amt">'+fmt(led.closingBalance!=null?led.closingBalance:led.balance)+'</td></tr>'
+      +'<tr class="total"><td colspan="5">الرصيد الحالي الكلي</td>'
+      +'<td class="amt">'+fmt(led.currentBalance!=null?led.currentBalance:led.balance)+'</td></tr></tbody></table></div>';
     return h+'</div>';
   }
 
@@ -7276,7 +7378,13 @@ VIEWS.accountant=function(params){
   }
 
   if(tab==='statements'){
-    const fin=(typeof L().financialStatements==='function')?L().financialStatements(S):null;
+    const fin=(typeof L().financialStatements==='function')
+      ?L().financialStatements(S,{from:params.finFrom||'',to:params.finTo||''}):null;
+    h+='<form id="fin-period-form" class="card filter-bar"><div class="field"><label>قائمة الدخل من تاريخ</label>'
+      +'<input name="from" type="date" value="'+esc(params.finFrom||'')+'"></div>'
+      +'<div class="field"><label>لحد تاريخ</label><input name="to" type="date" value="'+esc(params.finTo||'')+'"></div>'
+      +'<button class="btn" type="submit">اعرض الفترة</button>'
+      +'<span class="muted">سيبهم فاضيين للتراكمي من البداية. المركز المالي بيطلع لحد تاريخ النهاية.</span></form>';
     if(!fin) return h+'<div class="card">'+emptyState('القوائم المالية مش متاحة')+'</div>';
     const stmtTable=(title,groups,totalLabel,total)=>{
       let t='<div class="card">'+printHead(title)+'<h2>'+title+'</h2>'
@@ -7293,6 +7401,12 @@ VIEWS.accountant=function(params){
         +'</tbody></table></div></div>';
       return t;
     };
+    const taxDue=(typeof L().taxPayableDetails==='function')?L().taxPayableDetails(S):null;
+    if(taxDue) h+='<div class="alert '+(taxDue.total>0.005?'amber':'green')+'">'+icon('calc')
+      +'<span><b>ضرائب مستحقة لسه ما اتسددتش:</b> قيمة مضافة صافي '+money(taxDue.vat)
+      +' — ضريبة جدول '+money(taxDue.schedule)
+      +' — خصم أرباح '+money(taxDue.withholding)
+      +' — الإجمالي <b>'+money(taxDue.total)+'</b>. السداد من سند صرف وطبيعته «سداد ضرائب مستحقة».</span></div>';
     h+=stmtTable('قائمة الدخل (بالجنيه)',
         [['الإيرادات',fin.groups.revenue,-1,fin.revenue],
          ['المصروفات',fin.groups.expense,1,fin.expenses]],
@@ -7320,6 +7434,22 @@ VIEWS.accountant=function(params){
       .sort((a,b)=>String(b.date).localeCompare(String(a.date)));
     h+='<div class="card"><h2>القيود الافتتاحية (أرصدة أول المدة)</h2>'
       +'<p class="muted">أرصدة الحسابات في تاريخ بداية الشغل على البرنامج. القيد لازم يكون متوازن (مدين = دائن) ويدخل ميزان المراجعة وكشوف الحسابات المحاسبية على طول.</p>';
+    const openingRec=(typeof L().openingBalanceReconciliation==='function')
+      ?L().openingBalanceReconciliation(S):null;
+    if(openingRec){
+      if(openingRec.derived)
+        h+='<div class="alert green">'+icon('check')+'<span>مفيش قيد افتتاحي يدوي، فالبرنامج مولّد قيد افتتاحي تلقائي من أرصدة الحسابات والجهات والعهد القديمة قصاد رأس المال — كده المركز المالي بيبدأ من نفس أرصدة الشاشات.</span></div>';
+      (openingRec.warnings||[]).forEach(w=>{
+        h+='<div class="alert amber">'+icon('alert')+'<span>'+esc(w)+'</span></div>';
+      });
+      const diffs=(openingRec.rows||[]).filter(r=>Math.abs(num(r.difference))>=0.005);
+      if(diffs.length) h+='<div class="table-wrap"><table><thead><tr><th>الكود</th><th>الحساب</th>'
+        +'<th class="amt">المتوقع من الأرصدة الافتتاحية</th><th class="amt">المسجل في القيود الافتتاحية</th><th class="amt">الفرق</th></tr></thead><tbody>'
+        +diffs.map(r=>'<tr><td class="num">'+esc(r.code)+'</td><td><b>'+esc(r.account)+'</b></td>'
+          +'<td class="amt">'+fmt(r.expected)+'</td><td class="amt">'+fmt(r.recorded)+'</td>'
+          +'<td class="amt out">'+fmt(r.difference)+'</td></tr>').join('')
+        +'</tbody></table></div>';
+    }
     if(!rows.length) h+=emptyState('لسه مفيش قيود افتتاحية');
     else h+='<div class="table-wrap"><table><thead><tr><th>الرقم</th><th>التاريخ</th><th>البيان</th>'
       +'<th>الأسطر</th><th class="amt">الإجمالي</th><th></th></tr></thead><tbody>'
@@ -7547,6 +7677,12 @@ AFTER.accountant=function(params){
     view.params.ledgerTo=fd.get('to')||'';
     render();
   });
+  const ff=$('#fin-period-form');
+  if(ff) ff.addEventListener('submit',e=>{ e.preventDefault();
+    const fd=new FormData(ff);
+    view.params.finFrom=fd.get('from')||''; view.params.finTo=fd.get('to')||'';
+    render(); });
+
   const cs=$('#chart-search');
   if(cs) cs.addEventListener('submit',e=>{
     e.preventDefault();
@@ -8620,17 +8756,7 @@ document.addEventListener('click',async e=>{
     }
   }
   else if(act==='pay-recurring'){
-    const item=recurring().find(x=>x.id===el.getAttribute('data-id'));
-    if(item){
-      VD=null;
-      go('voucher',{kind:'payment',project:item.projectId||'',fresh:true});
-      if(VD){ VD.category=item.category||VD.category;
-        VD.description=item.name;
-        VD.allocations[0].category=item.category||'';
-        VD.allocations[0].amount=item.amount;
-        VD.lines[0].amount=item.amount;
-        render(); }
-    }
+    await postRecurringFlow(el.getAttribute('data-id'));
   }
   /* إعدادات */
   else if(act==='export-backup'){

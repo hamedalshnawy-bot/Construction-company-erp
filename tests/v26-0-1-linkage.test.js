@@ -90,8 +90,8 @@ test('26.0.1 ترابط كامل: سلف ومصروف مباشر ودفعات ت
   assert.strictEqual(Logic.projectSummary(s, 'project').paid, 28500);
   assert.strictEqual(Logic.projectBalance(s, 'project'), -28500);
   assert.strictEqual(Logic.statementFor(s, { type: 'project', id: 'project' }).closing, -28500);
-  assert.strictEqual(trialMap(s)['5010'], 16500); // يومية/تسويات/شاي/مرتب
-  assert.strictEqual(trialMap(s)['5020'], 12000); // إيجار مقر
+  assert.strictEqual(trialMap(s)['5010'], 28500); // كل مصروف مباشر على المشروع بما فيه الإيجار
+  assert.strictEqual(trialMap(s)['5020'] || 0, 0);
 
   // دفعات مقدمة/تحت الحساب قبل المستخلصات
   s.transactions.push(
@@ -136,8 +136,8 @@ test('26.0.1 ترابط كامل: سلف ومصروف مباشر ودفعات ت
   assert.ok(journal.every(e => Logic.journalBalanced(e)));
   const trial = trialMap(s);
   assert.deepStrictEqual(
-    [trial['1110'], trial['2010'], trial['2020'], trial['1120'], trial['4010'], trial['5010'], trial['5020']],
-    [0, 0, 0, 5000, -100000, 126500, 12000]);
+    [trial['1110'], trial['2010'], trial['2020'], trial['1120'], trial['4010'], trial['5010'], trial['5020'] || 0],
+    [0, 0, 0, 5000, -100000, 138500, 0]);
 });
 
 test('26.0.1 يومية ودوري مستحقان يدخلان عليا والالتزامات والاستحقاق بلا ازدواج', () => {

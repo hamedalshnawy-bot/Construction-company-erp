@@ -429,7 +429,7 @@ test('ترابط نهائي v14: كل الأرقام مسمّعة من بعضه�
     allocations: [{ partyId: 'f-supB', projectId: 'f-proj', billingId: receiptBil.id, amount: 1000 }] } });
   assert.strictEqual(badPay.ok, false);
   assert.match(badPay.error, /ما تتحسبش مرتين/);
-  r = act('saveVoucher', { tx: { date: D + '16', kind: 'payment',
+  r = act('saveVoucher', { tx: { confirmOverdraft: true, date: D + '16', kind: 'payment',
     description: 'دفعة مورد الحديد', lines: [{ accountId: 'f-bank', amount: 900000 }],
     allocations: [{ partyId: 'f-supB', billingId: receiptBil.id, amount: 900000 }] } });
   st = r.state;
@@ -503,12 +503,12 @@ test('ترابط نهائي v14: كل الأرقام مسمّعة من بعضه�
   assert.strictEqual(sum.received, 600000);
   assert.strictEqual(sum.paid, 138000);
   assert.strictEqual(sum.materialsCost, 304000);
-  assert.strictEqual(sum.actualCost, 442000);
+  assert.strictEqual(sum.actualCost, 644000); // مقاول 300 + مواد 304 + عهدة 30 + يومية إجمالي 10
   assert.strictEqual(sum.plannedCost, 2500000);
   assert.strictEqual(sum.expectedProfit, 1500000);
   assert.strictEqual(sum.certified, 950000);
   assert.strictEqual(sum.executedValue, 1000000);
-  assert.strictEqual(sum.owed, 185000);
+  assert.strictEqual(sum.owed, 200000); // 185 متبقي مقاول +15 احتجازه
   assert.strictEqual(sum.retentionHeldForUs, 50000);
   assert.strictEqual(sum.retentionHeldByUs, 15000);
   assert.strictEqual(Logic.statementFor(st, { type: 'project', id: 'f-proj' }).closing, -142000); // يشمل يومية العمال 8,000

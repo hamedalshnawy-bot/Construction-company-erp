@@ -301,8 +301,12 @@
   ]);
   function allocationNature(state, tx, al) {
     if (!al) return 'account';
+    if (al.taxSettlement === true || al.nature === 'tax' ||
+        String(al.category || (tx && tx.category) || '').trim() === 'سداد ضرائب مستحقة')
+      return 'tax';
     if (al.nature === 'direct' || al.nature === 'account') return al.nature;
     if (al.billingId) return 'account';
+    if (!al.partyId) return 'direct';
     const category = String(al.category || (tx && tx.category) || '').trim();
     if (DIRECT_ALLOCATION_CATEGORIES.has(category)) return 'direct';
     if (ACCOUNT_ALLOCATION_CATEGORIES.has(category)) return 'account';
@@ -311,6 +315,51 @@
   }
   const allocationIsDirect = (state, tx, al) =>
     allocationNature(state, tx, al) === 'direct';
+  const isRetentionReleaseTx = (tx) => !!tx && !!tx.sourceRef &&
+    tx.sourceRef.type === 'retentionRelease';
+  const isTaxSettlementAllocation = (tx, al) => !!al &&
+    (al.taxSettlement === true || al.nature === 'tax' ||
+     String(al.category || (tx && tx.category) || '').trim() === 'سداد ضرائب مستحقة');
+  const guaranteeCoverOf = (g) => money(g && g.coverAmount != null && Number(g.coverAmount) !== 0
+    ? g.coverAmount : (g && g.cover) || 0);
+  const guaranteeStatusOf = (g) => String((g && g.status) || 'ساري').trim();
+  const guaranteeIsActive = (g) => !!g &&
+    !/منتهي|ملغي|مسترد|مفرج|مصادر|expired|cancelled|canceled|released|confiscated/i
+      .test(guaranteeStatusOf(g));
+  const guaranteeIsReleased = (g) =>
+    /منتهي|مسترد|مفرج|expired|released/i.test(guaranteeStatusOf(g));
+  const guaranteeIsConfiscated = (g) =>
+    /مصادر|confiscated/i.test(guaranteeStatusOf(g));
+  const guaranteeIsCancelled = (g) =>
+    /ملغي|cancelled|canceled/i.test(guaranteeStatusOf(g));
+  /* حركة غطاء/عمولة خطاب الضمان النقدية لا تُفترض رجعيًا على
+   * سجلات قديمة: لا تتحرك الخزينة إلا لو السجل معلّم صراحة
+   * guaranteeCashPosted وله حساب. الإصدار يخرج الغطاء والعمولة،
+   * والإفراج/الانتهاء/الإلغاء يرجع الغطاء فقط، والمصادرة لا ترجعه. */
+  function guaranteeCashMovements(state, accountId) {
+    const out = [];
+    for (const g of (state && state.guarantees) || []) {
+      if (!g || g.guaranteeCashPosted !== true || !g.accountId) continue;
+      if (accountId && g.accountId !== accountId) continue;
+      const cover = toPiasters(guaranteeCoverOf(g));
+      const commission = toPiasters(g.commission || 0);
+      const issueDate = String(g.issueDate || g.date || '').slice(0, 10);
+      if (issueDate && (cover > 0 || commission > 0)) out.push({
+        guarantee: g, accountId: g.accountId, date: issueDate,
+        kind: 'guarantee_issue', inn: 0, out: cover + commission,
+        cover, commission
+      });
+      const closeDate = String(g.releaseDate || g.confiscationDate ||
+        g.statusDate || g.expiryDate || '').slice(0, 10);
+      if (cover > 0 && closeDate &&
+          (guaranteeIsReleased(g) || guaranteeIsCancelled(g))) out.push({
+        guarantee: g, accountId: g.accountId, date: closeDate,
+        kind: 'guarantee_release', inn: cover, out: 0,
+        cover, commission: 0
+      });
+    }
+    return out.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  }
   /* خصم سلفة من مستحق فاتورة/مستخلص مورد أو مقاول له مقابل في
    * رصيد الجهة، أما خصمها من مرتب موظف/مهندس أو يومية عامل فهو
    * تسوية أجر: ينقص العهدة فقط ولا يبقي رصيدًا وهميًا. */
@@ -347,10 +396,10 @@
     const wantKind = billing.kind === 'client_cert' ? 'receipt' : 'payment';
     let total = 0;
     for (const tx of activeTx(state || {})) {
-      if (tx.kind !== wantKind) continue;
+      if (tx.kind !== wantKind || isRetentionReleaseTx(tx)) continue;
       for (const al of tx.allocations || []) {
         if (al.billingId || al.partyId !== billing.partyId) continue;
-        if (allocationIsDirect(state, tx, al)) continue;
+        if (allocationIsDirect(state, tx, al) || isTaxSettlementAllocation(tx, al)) continue;
         if (billing.projectId && al.projectId && al.projectId !== billing.projectId) continue;
         total += toPiasters(al.amount);
       }
@@ -387,6 +436,13 @@
     }
     return total;
   }
+  function billingSupplierReturnPiasters(state, billingId) {
+    let total = 0;
+    for (const mv of (state && state.stockMoves) || [])
+      if (mv.kind === 'supplier_return' && mv.billingId === billingId)
+        total += toPiasters(mv.amount);
+    return total;
+  }
   function billingDeductionPiasters(state, billingId, excludeSettlementId) {
     let total = 0;
     for (const adv of (state && state.advances) || [])
@@ -401,17 +457,18 @@
    * ييجي بعدها. كل جنيه يتوزع مرة واحدة فقط، والمصروف المباشر
    * لا يدخل التجميع. خصم سلفة مورد/مقاول غير المربوط يعامل
    * بنفس الطريقة. */
-  function billingPoolAllocations(state, opts) {
+  function billingPoolAllocationDetails(state, opts) {
     opts = opts || {};
     const billings = [...((state && state.billings) || [])]
-      .filter(b => b && b.status !== 'rejected' && !b.archived)
+      .filter(b => b && b.status !== 'rejected')
       .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) ||
         String(a.id || '').localeCompare(String(b.id || '')));
     const capacity = new Map();
     for (const b of billings) {
       const baseline = opts.ignoreBaseline ? 0 : billingBaselinePiasters(state, b);
       const linked = billingAllocationsPiasters(state, b.id, opts.excludeTxId) +
-        billingDeductionPiasters(state, b.id, opts.excludeSettlementId);
+        billingDeductionPiasters(state, b.id, opts.excludeSettlementId) +
+        billingSupplierReturnPiasters(state, b.id);
       capacity.set(b.id, Math.max(0,
         Math.max(0, toPiasters(billingNetOf(b))) - baseline - linked));
     }
@@ -419,23 +476,30 @@
     for (const tx of activeTx(state || {})) {
       if (opts.excludeTxId && tx.id === opts.excludeTxId) continue;
       if (tx.kind !== 'receipt' && tx.kind !== 'payment') continue;
-      for (const al of tx.allocations || []) {
-        if (al.billingId || !al.partyId) continue;
-        if (allocationIsDirect(state, tx, al)) continue;
+      if (isRetentionReleaseTx(tx)) continue;
+      (tx.allocations || []).forEach((al, allocationIndex) => {
+        if (al.billingId || !al.partyId) return;
+        if (allocationIsDirect(state, tx, al) || isTaxSettlementAllocation(tx, al)) return;
         const amt = toPiasters(al.amount);
-        if (!(amt > 0)) continue;
+        if (!(amt > 0)) return;
         sources.push({ date: tx.date || '', id: tx.id || '',
+          sourceKey: 'tx:' + (tx.id || '') + ':' + allocationIndex,
+          txId: tx.id || null, allocationIndex,
           kind: tx.kind, partyId: al.partyId,
           projectId: al.projectId || null, amount: amt });
-      }
+      });
     }
     for (const adv of (state && state.advances) || []) {
       for (const st of advanceSettlementsRaw(adv)) {
         if (opts.excludeSettlementId && st.id === opts.excludeSettlementId) continue;
+        if (Array.isArray(opts.excludeSettlementIds) &&
+            opts.excludeSettlementIds.includes(st.id)) continue;
         if (st.billingId || !deductionIsBillingSettlement(state, adv, st)) continue;
         const amt = toPiasters(st.amount);
         if (!(amt > 0)) continue;
         sources.push({ date: st.date || adv.date || '', id: st.id || adv.id || '',
+          sourceKey: 'settlement:' + (st.id || adv.id || ''),
+          advanceId: adv.id || null, settlementId: st.id || null,
           kind: 'payment', partyId: adv.partyId,
           projectId: st.projectId || adv.projectId || null, amount: amt });
       }
@@ -443,6 +507,7 @@
     sources.sort((a, b) => String(a.date).localeCompare(String(b.date)) ||
       String(a.id).localeCompare(String(b.id)));
     const allocated = new Map();
+    const details = [];
     for (const src of sources) {
       let left = src.amount;
       for (const b of billings) {
@@ -455,11 +520,25 @@
         const take = Math.min(left, room);
         allocated.set(b.id, (allocated.get(b.id) || 0) + take);
         capacity.set(b.id, room - take);
+        details.push(Object.assign({}, src, {
+          billingId: b.id, billingKind: b.kind, billingSource: b.source || null,
+          amount: take
+        }));
         left -= take;
       }
     }
-    return allocated;
+    return { allocated, details };
   }
+  function billingPoolAllocations(state, opts) {
+    return billingPoolAllocationDetails(state, opts).allocated;
+  }
+  function poolAmountForSource(state, sourceKey, predicate) {
+    return billingPoolAllocationDetails(state).details
+      .filter(d => d.sourceKey === sourceKey && (!predicate || predicate(d)))
+      .reduce((sum, d) => sum + d.amount, 0);
+  }
+  const isGoodsReceiptBilling = (billing) => !!billing &&
+    billing.source === 'goods_receipt';
   function billingPoolPiasters(state, billing, excludeTxId) {
     if (!billing) return 0;
     return billingPoolAllocations(state, { excludeTxId }).get(billing.id) || 0;
@@ -468,7 +547,8 @@
     if (!billing) return 0;
     const net = Math.max(0, toPiasters(billingNetOf(billing)));
     const linked = billingAllocationsPiasters(state, billing.id, excludeTxId) +
-      billingDeductionPiasters(state, billing.id);
+      billingDeductionPiasters(state, billing.id) +
+      billingSupplierReturnPiasters(state, billing.id);
     const pool = billingPoolPiasters(state, billing, excludeTxId);
     let total;
     if (billing.legacyPaidBaseline !== undefined &&
@@ -574,6 +654,9 @@
           inn += toPiasters(st.amount);
       }
     }
+    for (const ev of guaranteeCashMovements(state, accountId)) {
+      inn += ev.inn; out += ev.out;
+    }
     return { in: fromPiasters(inn), out: fromPiasters(out) };
   }
 
@@ -617,10 +700,11 @@
   function liquidityByCurrency(state) {
     const map = {};
     for (const a of state.accounts || []) {
-      if (a.active === false || a.type === 'check') continue;
+      if (a.type === 'check') continue;
+      const bal = accountBalance(state, a.id);
+      if (a.active === false && toPiasters(bal) === 0) continue;
       const code = currencyCodeOf(a);
       map[code] = map[code] || { code, label: currencyLabel(code), total: 0, accounts: [] };
-      const bal = accountBalance(state, a.id);
       map[code].total = money(map[code].total + bal);
       map[code].accounts.push({ id: a.id, name: a.name, balance: bal });
     }
@@ -632,8 +716,11 @@
     /* نفس تعريف كارت «معايا كام» بالظبط: جنيه بس، من غير حسابات
      * الشيكات تحت التحصيل — مصدر واحد للرقم في كل الشاشات */
     return money((state.accounts || [])
-      .filter(a => a.active !== false && a.type !== 'check' && isEgpAccount(a))
-      .reduce((s, a) => s + accountBalance(state, a.id), 0));
+      .filter(a => a.type !== 'check' && isEgpAccount(a))
+      .reduce((s, a) => {
+        const bal = accountBalance(state, a.id);
+        return s + (a.active === false && toPiasters(bal) === 0 ? 0 : bal);
+      }, 0));
   }
   /* قيمة سطر سند بالجنيه: مبلغه × سعر التحويل اليدوي لو حسابه
    * بعملة غير الجنيه (fxRate = جنيه لكل وحدة من عملة الحساب). */
@@ -669,7 +756,8 @@
     for (const tx of activeTx(state)) {
       for (const al of tx.allocations || []) {
         if (al.partyId !== partyId) continue;
-        if (allocationIsDirect(state, tx, al)) continue;
+        if (allocationIsDirect(state, tx, al) ||
+            isTaxSettlementAllocation(tx, al)) continue;
         const amt = toPiasters(al.amount);
         if (tx.kind === 'receipt') bal -= amt;
         else if (tx.kind === 'payment') bal += amt;
@@ -685,6 +773,11 @@
       bal += advanceOpenPiasters(adv);
     }
     bal += deductionAddBackPiasters(state, partyId);
+    /* مرتجع مواد للمورد ينقص مستحقه بنفس قيمة المخزون الخارج،
+     * سواء ارتبط بفاتورة استلام بعينها أو بسجل المورد العام. */
+    for (const mv of state.stockMoves || [])
+      if (mv.kind === 'supplier_return' && mv.supplierId === partyId)
+        bal += toPiasters(mv.amount);
     return fromPiasters(bal);
   }
 
@@ -717,6 +810,74 @@
     }
     received += legacyReceived;
     paid += legacyPaid + advanceExpense + advanceDeduction;
+    /* 26.0.2: التكلفة الفعلية استحقاقية من مصدر واحد، لا «كل
+     * المدفوع + مواد المخزن». دفع مورد مواد المخزن (مقدمًا أو
+     * تحت الحساب أو بشيك أو خصم عهدة) يسوّي مستحق الاستلام،
+     * والتكلفة تدخل مرة واحدة عند صرف المادة للمشروع. استرداد
+     * الاحتجاز حركة نقدية/رصيد، وليس تكلفة أو تحصيلًا جديدًا. */
+    const poolDetails = billingPoolAllocationDetails(state).details;
+    const goodsPoolBySource = new Map();
+    const billingPoolBySource = new Map();
+    for (const d of poolDetails) {
+      billingPoolBySource.set(d.sourceKey,
+        (billingPoolBySource.get(d.sourceKey) || 0) + d.amount);
+      if (d.billingSource === 'goods_receipt')
+        goodsPoolBySource.set(d.sourceKey,
+          (goodsPoolBySource.get(d.sourceKey) || 0) + d.amount);
+    }
+    let billingCost = 0;
+    for (const b of state.billings || []) {
+      if (b.projectId !== projectId || b.status === 'rejected' ||
+          b.kind === 'client_cert' || isGoodsReceiptBilling(b)) continue;
+      billingCost += Math.max(0, toPiasters(b.gross) -
+        toPiasters(b.penalty) - toPiasters(b.materialsDeduction));
+    }
+    let directCost = 0;
+    const goodsRemainingByParty = new Map();
+    for (const b of state.billings || []) {
+      if (!isGoodsReceiptBilling(b) || b.status === 'rejected') continue;
+      if (b.projectId && b.projectId !== projectId) continue;
+      goodsRemainingByParty.set(b.partyId,
+        (goodsRemainingByParty.get(b.partyId) || 0) +
+        toPiasters(billingRemaining(state, b)));
+    }
+    for (const tx of activeTx(state)) {
+      if (tx.kind !== 'payment' || isRetentionReleaseTx(tx)) continue;
+      (tx.allocations || []).forEach((al, allocationIndex) => {
+        if (al.projectId !== projectId) return;
+        if (!allocationIsDirect(state, tx, al) ||
+            isTaxSettlementAllocation(tx, al)) return;
+        let amt = toPiasters(al.amount);
+        const party = al.partyId ? byId(state.parties, al.partyId) : null;
+        const cat = String(al.category || tx.category || '');
+        if (party && party.kind === 'supplier' &&
+            /مواد|مشتريات/.test(cat)) {
+          const room = goodsRemainingByParty.get(al.partyId) || 0;
+          const excluded = Math.min(amt, room);
+          goodsRemainingByParty.set(al.partyId, room - excluded);
+          amt -= excluded;
+        }
+        directCost += Math.max(0, amt);
+      });
+    }
+    let deductionCost = 0;
+    for (const adv of state.advances || []) {
+      for (const st of advanceSettlementsRaw(adv)) {
+        if (st.type !== 'deduction' || st.legacySettlement) continue;
+        if ((st.projectId || adv.projectId || null) !== projectId) continue;
+        const linkedBilling = st.billingId ? byId(state.billings, st.billingId) : null;
+        if (linkedBilling && linkedBilling.kind !== 'client_cert') continue;
+        const pooled = billingPoolBySource.get('settlement:' + (st.id || adv.id || '')) || 0;
+        deductionCost += Math.max(0, toPiasters(st.amount) - pooled);
+      }
+    }
+    let postedLaborAdvances = 0;
+    for (const row of state.labor || []) {
+      if (row.projectId !== projectId || !row.postedTxId) continue;
+      const matched = laborDeductionPiasters(state, row);
+      postedLaborAdvances += Math.max(0,
+        Math.min(toPiasters(row.advances), laborGrossPiasters(row)) - matched);
+    }
     // علينا في المشروع: فواتير ومستخلصات موردين/مقاولين ناقص المدفوع الفعلي لكل واحد
     // (المشتق من تخصيصات السندات، أو قيمة paid القديمة كـfallback — شوف billingPaid)
     let owed = 0, certIn = 0;
@@ -726,6 +887,8 @@
       else owed += toPiasters(Math.max(0, billingRemaining(state, b)));
     }
     owed += extraPayablePiasters(state, todayStr(), projectId);
+    owed += openCheckCommitmentPiasters(state, { direction: 'out', projectId });
+    owed += toPiasters(retentionSummary(state, { projectId }).contractor.remaining);
     const plannedCost = (state.budgets || [])
       .filter(b => b.projectId === projectId)
       .reduce((s, b) => s + toPiasters(b.planned), 0);
@@ -736,7 +899,8 @@
      * يمنعه) عشان التكلفة ما تتحسبش مرتين. */
     const materialsCost = toPiasters(projectMaterialsCost(state, projectId));
     const accrued = accruedProjectCostPiasters(state, projectId, todayStr());
-    const actualCost = paid + materialsCost + accrued.total;
+    const actualCost = billingCost + directCost + advanceExpense +
+      deductionCost + materialsCost + accrued.total + postedLaborAdvances;
     // قيمة المشروع من المقايسة + أوامر التغيير المعتمدة لو فيه مقايسة (v12)،
     // وإلا قيمة العقد المكتوبة زي ما هي (بيانات قديمة)
     const contractValue = toPiasters(projectContractValue(state, project));
@@ -894,6 +1058,12 @@
     }
     const txs = activeTx(state).slice().sort((a, b) =>
       String(a.date).localeCompare(String(b.date)) || String(a.voucherNo).localeCompare(String(b.voucherNo)));
+    const goodsPoolBySource = new Map();
+    for (const d of billingPoolAllocationDetails(state).details) {
+      if (d.billingSource !== 'goods_receipt') continue;
+      goodsPoolBySource.set(d.sourceKey,
+        (goodsPoolBySource.get(d.sourceKey) || 0) + d.amount);
+    }
     for (const tx of txs) {
       if (sel.type === 'account') {
         let inn = 0, out = 0, hit = false;
@@ -924,27 +1094,28 @@
          * المشروع (v20): سند متقسم على مشروعين يظهر سطرين
          * بمبلغ كل مشروع، ومجموعهما مبلغ السند من غير ازدواج. */
         const groups = new Map();
-        for (const al of tx.allocations || []) {
+        (tx.allocations || []).forEach((al, allocationIndex) => {
           let inn = 0, out = 0;
           const nature = allocationNature(state, tx, al);
           if (sel.type === 'party') {
-            if (al.partyId !== sel.id) continue;
-            /* المصروف/الإيراد المباشر يظهر في كشف الجهة للمراجعة
-             * لكن بصافي صفر على رصيدها؛ والدفعة تحت الحساب فقط
-             * هي التي تحرك الرصيد. */
-            if (nature === 'direct') { inn = 0; out = 0; }
+            if (al.partyId !== sel.id) return;
+            if (nature === 'direct' || nature === 'tax') { inn = 0; out = 0; }
             else if (tx.kind === 'receipt') out = toPiasters(al.amount);
             else if (tx.kind === 'payment') inn = toPiasters(al.amount);
-            else continue;
-          } else { // مشروع
-            if (al.projectId !== sel.id) continue;
-            if (nature === 'direct') {
+            else return;
+          } else {
+            if (al.projectId !== sel.id) return;
+            if (nature === 'tax') { inn = 0; out = 0; }
+            else if (nature === 'direct') {
               if (tx.kind === 'receipt') inn = toPiasters(al.amount);
               else if (tx.kind === 'payment') out = toPiasters(al.amount);
-              else continue;
+              else return;
             } else if (tx.kind === 'receipt') out = toPiasters(al.amount);
-            else if (tx.kind === 'payment') inn = toPiasters(al.amount);
-            else continue;
+            else if (tx.kind === 'payment') {
+              const goodsPool = goodsPoolBySource.get(
+                'tx:' + tx.id + ':' + allocationIndex) || 0;
+              inn = Math.max(0, toPiasters(al.amount) - goodsPool);
+            } else return;
           }
           const key = (sel.type === 'party' ? (al.projectId || '') : (al.partyId || '')) +
             '|' + nature;
@@ -956,7 +1127,7 @@
           const g = groups.get(key);
           g.inn += inn; g.out += out;
           if (al.category) g.categories.add(al.category);
-        }
+        });
         for (const g of groups.values()) {
           rows.push(Object.assign({
             date: tx.date, voucherNo: tx.voucherNo, kind: tx.kind,
@@ -993,6 +1164,17 @@
           }, projectRef(state, st.projectId || adv.projectId || null),
              partyRef(state, adv.partyId || null)));
         }
+      }
+      for (const ev of guaranteeCashMovements(state, sel.id)) {
+        rows.push(Object.assign({
+          date: ev.date, voucherNo: '', kind: ev.kind,
+          description: ev.kind === 'guarantee_issue'
+            ? 'غطاء وعمولة خطاب ضمان اتخصموا من الحساب'
+            : 'غطاء خطاب ضمان رجع للحساب',
+          responsible: '', category: 'خطابات ضمان',
+          in: fromPiasters(ev.inn), out: fromPiasters(ev.out)
+        }, projectRef(state, ev.guarantee.projectId || null),
+           partyRef(state, ev.guarantee.partyId || null)));
       }
       rows.sort((a, b) => String(a.date).localeCompare(String(b.date)) ||
         String(a.voucherNo).localeCompare(String(b.voucherNo)));
@@ -1071,6 +1253,13 @@
             if ((st.projectId || adv.projectId || null) !== sel.id) continue;
             if (st.type !== 'expense' && st.type !== 'deduction') continue;
             const party = byId(state.parties, adv.partyId);
+            const linkedBilling = st.billingId ? byId(state.billings, st.billingId) : null;
+            const goodsPool = goodsPoolBySource.get('settlement:' + (st.id || adv.id || '')) || 0;
+            const goodsSettled = st.type === 'deduction' &&
+              (isGoodsReceiptBilling(linkedBilling) || goodsPool > 0);
+            const deductionIn = st.type === 'deduction' &&
+              deductionIsBillingSettlement(state, adv, st)
+              ? Math.max(0, toPiasters(st.amount) - goodsPool) : 0;
             rows.push({
               date: st.date || adv.date, voucherNo: adv.voucherNo || '',
               kind: 'advance_settlement',
@@ -1079,8 +1268,7 @@
                 ((party && party.name) || '') +
                 (st.notes ? ' — ' + st.notes : ''),
               responsible: '', category: st.category || 'سلف وعهد',
-              in: st.type === 'deduction' &&
-                deductionIsBillingSettlement(state, adv, st) ? money(st.amount) : 0,
+              in: fromPiasters(deductionIn),
               out: st.type === 'expense' || (st.type === 'deduction' &&
                 !deductionIsBillingSettlement(state, adv, st)) ? money(st.amount) : 0,
               dueDate: null,
@@ -1149,6 +1337,21 @@
           }
         }
       }
+      for (const mv of state.stockMoves || []) {
+        if (mv.kind !== 'supplier_return') continue;
+        const match = sel.type === 'party'
+          ? mv.supplierId === sel.id : mv.projectId === sel.id;
+        if (!match) continue;
+        const mat = byId(state.materials, mv.materialId);
+        rows.push({
+          date: mv.date, voucherNo: mv.number || '', kind: 'supplier_return',
+          description: 'مرتجع مواد للمورد' + (mat ? ': ' + mat.name : ''),
+          responsible: mv.responsible || '', category: 'مرتجع مواد',
+          in: money(mv.amount), out: 0, dueDate: null,
+          ...projectRef(state, mv.projectId || null),
+          ...partyRef(state, mv.supplierId || null)
+        });
+      }
       rows.sort((a, b) => String(a.date).localeCompare(String(b.date)) ||
         String(a.voucherNo).localeCompare(String(b.voucherNo)));
     }
@@ -1159,10 +1362,49 @@
       totIn += toPiasters(r.in); totOut += toPiasters(r.out);
       r.balance = fromPiasters(bal);
     }
+    const accruals = [];
+    if (sel.type === 'project' || sel.type === 'party') {
+      for (const row of state.labor || []) {
+        if (activePostingTx(state, 'labor', row.id)) continue;
+        if (row.date && String(row.date).slice(0, 10) > todayStr()) continue;
+        if (sel.type === 'project' && row.projectId !== sel.id) continue;
+        if (sel.type === 'party' && row.workerId !== sel.id) continue;
+        const net = laborNet(row, state);
+        if (net > 0) accruals.push({ type: 'labor', id: row.id,
+          label: 'يومية عمال مستحقة لسه ما اتدفعتش', date: row.date,
+          amount: net, direction: 'out' });
+      }
+      if (sel.type === 'project') {
+        for (const rec of state.recurring || []) {
+          if ((rec.projectId || null) !== sel.id) continue;
+          const info = recurringDueInfo(state, rec, todayStr());
+          if (info.isDue && info.amountDue > 0) accruals.push({
+            type: 'recurring', id: rec.id,
+            label: 'مصروف دوري مستحق: ' + (rec.name || ''),
+            date: info.dueDate, amount: info.amountDue, direction: 'out',
+            periods: info.periods });
+        }
+      }
+      for (const direction of ['in', 'out']) {
+        const amount = openCheckCommitmentPiasters(state, {
+          direction,
+          partyId: sel.type === 'party' ? sel.id : undefined,
+          projectId: sel.type === 'project' ? sel.id : undefined
+        });
+        if (amount > 0) accruals.push({ type: 'openCheck',
+          label: direction === 'in'
+            ? 'شيكات واردة مفتوحة زائدة عن المستخلصات'
+            : 'شيكات صادرة مفتوحة زائدة عن المستحقات',
+          amount: fromPiasters(amount), direction });
+      }
+    }
+    const accrualNet = accruals.reduce((sum, r) =>
+      sum + (r.direction === 'in' ? toPiasters(r.amount) : -toPiasters(r.amount)), 0);
     return {
       opening: money(opening), rows,
       totalIn: fromPiasters(totIn), totalOut: fromPiasters(totOut),
       net: fromPiasters(totIn - totOut), closing: fromPiasters(bal),
+      accruals, closingWithAccruals: fromPiasters(bal + accrualNet),
       projectTotals: statementProjectTotals(rows),
       partyTotals: statementPartyTotals(rows)
     };
@@ -1179,16 +1421,27 @@
       const baseline = billingBaselinePiasters(state, b);
       bal += b.kind === 'client_cert' ? (net - baseline) : -(net) + baseline;
     }
+    const goodsPoolBySource = new Map();
+    for (const d of billingPoolAllocationDetails(state).details) {
+      if (d.billingSource !== 'goods_receipt') continue;
+      goodsPoolBySource.set(d.sourceKey,
+        (goodsPoolBySource.get(d.sourceKey) || 0) + d.amount);
+    }
     for (const tx of activeTx(state)) {
-      for (const al of tx.allocations || []) {
-        if (al.projectId !== projectId) continue;
+      (tx.allocations || []).forEach((al, allocationIndex) => {
+        if (al.projectId !== projectId) return;
+        if (isTaxSettlementAllocation(tx, al)) return;
         const amt = toPiasters(al.amount);
         if (allocationIsDirect(state, tx, al)) {
           if (tx.kind === 'receipt') bal += amt;
           else if (tx.kind === 'payment') bal -= amt;
         } else if (tx.kind === 'receipt') bal -= amt;
-        else if (tx.kind === 'payment') bal += amt;
-      }
+        else if (tx.kind === 'payment') {
+          const goodsPool = goodsPoolBySource.get(
+            'tx:' + tx.id + ':' + allocationIndex) || 0;
+          bal += Math.max(0, amt - goodsPool);
+        }
+      });
     }
     bal -= toPiasters(projectMaterialsCost(state, projectId));
     for (const adv of state.advances || []) {
@@ -1196,10 +1449,18 @@
       for (const st of advanceSettlementsRaw(adv)) {
         if (st.type !== 'deduction' || st.legacySettlement) continue;
         if ((st.projectId || adv.projectId || null) !== projectId) continue;
-        bal += deductionIsBillingSettlement(state, adv, st)
-          ? toPiasters(st.amount) : -toPiasters(st.amount);
+        if (!deductionIsBillingSettlement(state, adv, st)) {
+          bal -= toPiasters(st.amount);
+        } else {
+          const goodsPool = goodsPoolBySource.get(
+            'settlement:' + (st.id || adv.id || '')) || 0;
+          bal += Math.max(0, toPiasters(st.amount) - goodsPool);
+        }
       }
     }
+    for (const mv of state.stockMoves || [])
+      if (mv.kind === 'supplier_return' && mv.projectId === projectId)
+        bal += toPiasters(mv.amount);
     return fromPiasters(bal);
   }
 
@@ -1305,6 +1566,19 @@
         });
       }
     }
+    for (const ev of guaranteeCashMovements(state, accountId)) {
+      events.push({
+        id: ev.guarantee.id + ':' + ev.kind, date: ev.date, voucherNo: '',
+        kind: ev.kind,
+        description: ev.kind === 'guarantee_issue'
+          ? 'غطاء وعمولة خطاب ضمان اتخصموا من الحساب'
+          : 'غطاء خطاب ضمان رجع للحساب',
+        responsible: '', category: 'خطابات ضمان', methods: [],
+        partyIds: ev.guarantee.partyId ? [ev.guarantee.partyId] : [],
+        projectIds: ev.guarantee.projectId ? [ev.guarantee.projectId] : [],
+        inn: ev.inn, out: ev.out
+      });
+    }
     events.sort((a, b) => String(a.date).localeCompare(String(b.date)) ||
       String(a.voucherNo).localeCompare(String(b.voucherNo)) ||
       String(a.id).localeCompare(String(b.id)));
@@ -1363,34 +1637,46 @@
   function totalsByPeriod(state, period, key) {
     let inn = 0, out = 0;
     const byMethod = {};
+    const add = (date, amt, method, isIn) => {
+      if (periodKey(date, period) !== key || !(amt > 0)) return;
+      const m = method || 'cash';
+      byMethod[m] = byMethod[m] || { in: 0, out: 0 };
+      if (isIn) { inn += amt; byMethod[m].in += amt; }
+      else { out += amt; byMethod[m].out += amt; }
+    };
     for (const tx of activeTx(state)) {
-      if (periodKey(tx.date, period) !== key) continue;
-      if (tx.kind !== 'receipt' && tx.kind !== 'payment') continue;
       for (const line of tx.lines || []) {
-        /* الداخل/الخارج دايمًا بالجنيه: سطر العملة الأجنبية بسعره اليدوي */
-        const amt = toPiasters(lineEgpAmount(state, line));
-        const m = line.method || 'cash';
-        byMethod[m] = byMethod[m] || { in: 0, out: 0 };
-        if (tx.kind === 'receipt') { inn += amt; byMethod[m].in += amt; }
-        else { out += amt; byMethod[m].out += amt; }
+        const acc = byId(state.accounts, line.accountId);
+        if (!acc || !isEgpAccount(acc) || acc.type === 'check') continue;
+        if (tx.kind === 'transfer') continue;
+        const amt = toPiasters(line.amount);
+        const isIn = tx.kind === 'receipt' || tx.kind === 'owner_in';
+        add(tx.date, amt, line.method, isIn);
+      }
+      if (tx.kind === 'transfer' && Number(tx.fee) > 0) {
+        const src = (tx.lines || []).find(l => l.dir !== 'in');
+        const acc = src ? byId(state.accounts, src.accountId) : null;
+        if (acc && isEgpAccount(acc) && acc.type !== 'check')
+          add(tx.date, toPiasters(tx.fee), src.method, false);
       }
     }
-    /* سلف نقدية وردها داخل/خارج الفترة بطريقة دفعها، بلا ازدواج
-     * لأنها ليست سندات. المصروف والخصم غير نقديين فلا يدخلان. */
     for (const adv of state.advances || []) {
-      const addCash = (date, amt, method, isIn) => {
-        if (periodKey(date, period) !== key || !(amt > 0)) return;
-        const m = method || 'cash';
-        byMethod[m] = byMethod[m] || { in: 0, out: 0 };
-        if (isIn) { inn += amt; byMethod[m].in += amt; }
-        else { out += amt; byMethod[m].out += amt; }
-      };
-      if (advanceCashPosted(adv))
-        addCash(adv.date, toPiasters(adv.amount), adv.paymentMethod, false);
-      for (const st of advanceSettlementsRaw(adv))
-        if (st.type === 'cash_return' && !st.legacySettlement)
-          addCash(st.date || adv.date, toPiasters(st.amount),
+      const acc = byId(state.accounts, adv.accountId);
+      if (advanceCashPosted(adv) && acc && isEgpAccount(acc) && acc.type !== 'check')
+        add(adv.date, toPiasters(adv.amount), adv.paymentMethod, false);
+      for (const st of advanceSettlementsRaw(adv)) {
+        if (st.type !== 'cash_return' || st.legacySettlement) continue;
+        const retAcc = byId(state.accounts, st.accountId || adv.accountId);
+        if (retAcc && isEgpAccount(retAcc) && retAcc.type !== 'check')
+          add(st.date || adv.date, toPiasters(st.amount),
             st.paymentMethod || adv.paymentMethod, true);
+      }
+    }
+    for (const ev of guaranteeCashMovements(state)) {
+      const acc = byId(state.accounts, ev.accountId);
+      if (!acc || !isEgpAccount(acc) || acc.type === 'check') continue;
+      if (ev.inn > 0) add(ev.date, ev.inn, 'خطابات ضمان', true);
+      if (ev.out > 0) add(ev.date, ev.out, 'خطابات ضمان', false);
     }
     for (const m of Object.keys(byMethod)) {
       byMethod[m] = { in: fromPiasters(byMethod[m].in), out: fromPiasters(byMethod[m].out) };
@@ -1421,6 +1707,10 @@
             inn += toPiasters(st.amount);
         }
       }
+      for (const ev of guaranteeCashMovements(state, acc.id)) {
+        if (periodKey(ev.date, period) !== key) continue;
+        inn += ev.inn; out += ev.out;
+      }
       return {
         account: acc, in: fromPiasters(inn), out: fromPiasters(out),
         balance: accountBalance(state, acc.id)
@@ -1439,7 +1729,7 @@
     today = today || todayStr();
     const out = [];
     for (const b of state.billings || []) {
-      if (b.kind !== 'client_cert' || b.status === 'rejected' || b.archived) continue;
+      if (b.kind !== 'client_cert' || b.status === 'rejected') continue;
       const remaining = billingRemaining(state, b);
       if (remaining <= 0) continue;
       if (!b.dueDate || b.dueDate >= today) continue; // لسه ما استحقش — مش متأخر
@@ -1464,25 +1754,62 @@
    * مرتين. الزائد فقط (شيك أكبر من المتبقي) التزام إضافي، ويوزع
    * متبقي المستخلص على شيكاته المرتبطة بترتيب الاستحقاق حتى لا
    * يغطي شيكان نفس المتبقي مرتين. يرجع Map checkId -> excess. */
-  function linkedCheckExcess(state, direction) {
-    const pool = {};
-    for (const b of state.billings || []) {
-      if (b.status === 'rejected' || b.archived) continue;
-      if (direction === 'out' && b.kind === 'client_cert') continue;
-      if (direction === 'in' && b.kind !== 'client_cert') continue;
-      pool[b.id] = toPiasters(billingRemaining(state, b));
-    }
-    const excess = new Map();
-    const checks = (state.checks || [])
-      .filter(c => c.direction === direction && c.billingId && isOpenCheck(state, c))
-      .slice().sort((a, b) => String(a.dueDate || '9999').localeCompare(String(b.dueDate || '9999')) ||
-        String(a.id).localeCompare(String(b.id)));
+  function openCheckCommitments(state, direction) {
+    const billings = [...((state && state.billings) || [])]
+      .filter(b => b && b.status !== 'rejected' &&
+        (direction === 'in' ? b.kind === 'client_cert' : b.kind !== 'client_cert'))
+      .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) ||
+        String(a.id || '').localeCompare(String(b.id || '')));
+    const pool = new Map(billings.map(b => [b.id,
+      Math.max(0, toPiasters(billingRemaining(state, b)))]));
+    const checks = ((state && state.checks) || [])
+      .filter(c => c.direction === direction && isOpenCheck(state, c))
+      .slice().sort((a, b) =>
+        (!!b.billingId) - (!!a.billingId) ||
+        String(a.dueDate || '9999').localeCompare(String(b.dueDate || '9999')) ||
+        String(a.id || '').localeCompare(String(b.id || '')));
+    const out = new Map();
     for (const c of checks) {
-      const amt = toPiasters(c.amount);
-      const covered = Math.min(amt, Math.max(0, pool[c.billingId] || 0));
-      pool[c.billingId] = Math.max(0, (pool[c.billingId] || 0) - covered);
-      excess.set(c.id, amt - covered);
+      let left = Math.max(0, toPiasters(c.amount));
+      let covered = 0;
+      const takeFrom = (billing) => {
+        if (!(left > 0) || !billing) return;
+        const room = pool.get(billing.id) || 0;
+        const take = Math.min(left, room);
+        if (!(take > 0)) return;
+        pool.set(billing.id, room - take);
+        covered += take; left -= take;
+      };
+      if (c.billingId) takeFrom(billings.find(b => b.id === c.billingId));
+      if (left > 0 && c.partyId) {
+        for (const b of billings) {
+          if (!(left > 0)) break;
+          if (b.partyId !== c.partyId) continue;
+          if (c.projectId && b.projectId && c.projectId !== b.projectId) continue;
+          takeFrom(b);
+        }
+      }
+      out.set(c.id, { check: c, amount: toPiasters(c.amount),
+        covered, excess: left });
     }
+    return out;
+  }
+  function openCheckCommitmentPiasters(state, opts) {
+    opts = opts || {};
+    const direction = opts.direction === 'in' ? 'in' : 'out';
+    let total = 0;
+    for (const row of openCheckCommitments(state, direction).values()) {
+      const c = row.check;
+      if (opts.partyId && c.partyId !== opts.partyId) continue;
+      if (opts.projectId && c.projectId !== opts.projectId) continue;
+      total += row.excess;
+    }
+    return total;
+  }
+  function linkedCheckExcess(state, direction) {
+    const excess = new Map();
+    for (const row of openCheckCommitments(state, direction).values())
+      if (row.check.billingId) excess.set(row.check.id, row.excess);
     return excess;
   }
   /* تكلفة مستحقة لسه ما اترحّلتش: يومية عمال بإجماليها ناقص
@@ -1491,37 +1818,18 @@
   function accruedProjectCostPiasters(state, projectId, today) {
     today = today || todayStr();
     let labor = 0, recurring = 0;
-    const deductionPool = [];
-    for (const adv of (state && state.advances) || []) {
-      for (const st of advanceSettlementsRaw(adv)) {
-        if (st.type !== 'deduction' || st.legacySettlement) continue;
-        if (deductionIsBillingSettlement(state, adv, st)) continue;
-        deductionPool.push({ partyId: adv.partyId, date: st.date || adv.date || '',
-          projectId: st.projectId || adv.projectId || null,
-          amount: toPiasters(st.amount), left: toPiasters(st.amount) });
-      }
-    }
     const rows = [...((state && state.labor) || [])]
       .filter(r => (r.projectId || null) === projectId &&
-        !activePostingTx(state, 'labor', r.id))
-      .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) ||
-        String(a.id || '').localeCompare(String(b.id || '')));
+        !activePostingTx(state, 'labor', r.id) &&
+        (!r.date || String(r.date).slice(0, 10) <= today));
     for (const row of rows) {
-      let left = Math.max(0, toPiasters(laborGross(row)));
-      for (const d of deductionPool) {
-        if (left <= 0) break;
-        if (d.projectId !== projectId || !(d.left > 0)) continue;
-        if (row.date && d.date && d.date < row.date) continue;
-        if (row.workerId && d.partyId !== row.workerId) continue;
-        const take = Math.min(left, d.left);
-        d.left -= take; left -= take;
-      }
-      labor += left;
+      labor += Math.max(0, laborGrossPiasters(row) -
+        laborDeductionPiasters(state, row));
     }
     for (const rec of (state && state.recurring) || []) {
       if ((rec.projectId || null) !== projectId) continue;
       const info = recurringDueInfo(state, rec, today);
-      if (info.isDue && Number(rec.amount) > 0) recurring += toPiasters(rec.amount);
+      if (info.isDue) recurring += toPiasters(info.amountDue);
     }
     return { labor, recurring, total: labor + recurring };
   }
@@ -1529,7 +1837,7 @@
     today = today || todayStr();
     const out = [];
     for (const b of state.billings || []) {
-      if (b.kind === 'client_cert' || b.status === 'rejected' || b.archived) continue;
+      if (b.kind === 'client_cert' || b.status === 'rejected') continue;
       const remaining = billingRemaining(state, b);
       if (remaining <= 0) continue;
       out.push({
@@ -1540,11 +1848,9 @@
         daysLate: b.dueDate ? Math.max(0, daysBetween(b.dueDate, today)) : 0
       });
     }
-    const excess = linkedCheckExcess(state, 'out');
-    for (const c of state.checks || []) {
-      if (c.direction !== 'out' || !isOpenCheck(state, c)) continue;
-      const amount = c.billingId
-        ? fromPiasters(excess.get(c.id) || 0) : money(c.amount);
+    for (const row of openCheckCommitments(state, 'out').values()) {
+      const c = row.check;
+      const amount = fromPiasters(row.excess);
       if (!(amount > 0)) continue;
       out.push({
         label: 'شيك صادر ' + (c.checkNo || ''), party: byId(state.parties, c.partyId),
@@ -1559,7 +1865,8 @@
      * يخرج من هنا ويدخل سند الصرف مرة واحدة. */
     for (const row of state.labor || []) {
       if (activePostingTx(state, 'labor', row.id)) continue;
-      const net = laborNet(row);
+      if (row.date && String(row.date).slice(0, 10) > today) continue;
+      const net = laborNet(row, state);
       if (!(net > 0)) continue;
       out.push({
         label: 'يومية عمال لسه ما اترحّلتش',
@@ -1570,14 +1877,35 @@
     }
     for (const rec of state.recurring || []) {
       const info = recurringDueInfo(state, rec, today);
-      if (!info.isDue || !(Number(rec.amount) > 0)) continue;
+      if (!info.isDue || !(info.amountDue > 0)) continue;
       out.push({
-        label: 'مصروف دوري مستحق: ' + (rec.name || ''),
+        label: 'مصروف دوري مستحق: ' + (rec.name || '') +
+          (info.periods.length > 1 ? ' (' + info.periods.length + ' شهور)' : ''),
         party: null, project: byId(state.projects, rec.projectId),
-        amount: money(rec.amount), dueDate: info.dueDate,
-        recurringId: rec.id,
+        amount: info.amountDue, dueDate: info.dueDate,
+        recurringId: rec.id, periods: info.periods,
         daysLate: Math.max(0, daysBetween(info.dueDate, today))
       });
+    }
+    const retentionPayable = retentionSummary(state, {}).contractor.remaining;
+    if (retentionPayable > 0) out.push({
+      label: 'احتجاز ضمان علينا للمقاولين والموردين', party: null,
+      project: null, amount: retentionPayable, dueDate: null,
+      retentionPayable: true, daysLate: 0
+    });
+    for (const tax of taxPayableDetails(state)) {
+      if (!(tax.amount > 0)) continue;
+      out.push({ label: tax.label, party: null, project: null,
+        amount: tax.amount, dueDate: null, taxCode: tax.code, daysLate: 0 });
+    }
+    for (const g of state.guarantees || []) {
+      if (!guaranteeIsActive(g) || g.guaranteeCashPosted === true) continue;
+      const amount = money(guaranteeCoverOf(g) + money(g.commission || 0));
+      if (!(amount > 0)) continue;
+      out.push({ label: 'غطاء وعمولة خطاب ضمان لسه ما اتخصموش من حساب',
+        party: byId(state.parties, g.partyId),
+        project: byId(state.projects, g.projectId), amount,
+        dueDate: g.issueDate || null, guaranteeId: g.id, daysLate: 0 });
     }
     return out.sort((a, b) => String(a.dueDate || '9999').localeCompare(String(b.dueDate || '9999')));
   }
@@ -1587,13 +1915,14 @@
     for (const row of (state && state.labor) || []) {
       if (projectId !== undefined && (row.projectId || null) !== projectId) continue;
       if (activePostingTx(state, 'labor', row.id)) continue;
-      const net = laborNet(row);
+      if (row.date && String(row.date).slice(0, 10) > today) continue;
+      const net = laborNet(row, state);
       if (net > 0) total += toPiasters(net);
     }
     for (const rec of (state && state.recurring) || []) {
       if (projectId !== undefined && (rec.projectId || null) !== projectId) continue;
       const info = recurringDueInfo(state, rec, today);
-      if (info.isDue && Number(rec.amount) > 0) total += toPiasters(rec.amount);
+      if (info.isDue) total += toPiasters(info.amountDue);
     }
     return total;
   }
@@ -1601,19 +1930,33 @@
    * موجبة، عليا = أرصدة سالبة + يوميات/دوري مستحق لسه ما
    * اترحّلش (مش ممثل في رصيد جهة). */
   function homeTotals(state, today) {
+    today = today || todayStr();
     let toMe = 0, iOwe = 0;
     for (const party of (state && state.parties) || []) {
       const bal = toPiasters(partyBalance(state, party.id));
       if (bal > 0) toMe += bal;
       else if (bal < 0) iOwe += -bal;
     }
-    const extra = extraPayablePiasters(state, today || todayStr());
+    const extra = extraPayablePiasters(state, today);
+    const checkIn = openCheckCommitmentPiasters(state, { direction: 'in' });
+    const checkOut = openCheckCommitmentPiasters(state, { direction: 'out' });
+    const tax = taxPayablePiasters(state);
+    let guaranteeUnposted = 0;
+    for (const g of (state && state.guarantees) || []) {
+      if (!guaranteeIsActive(g) || g.guaranteeCashPosted === true) continue;
+      guaranteeUnposted += toPiasters(guaranteeCoverOf(g)) +
+        toPiasters(g.commission || 0);
+    }
     return {
       liquidity: totalLiquidity(state),
-      owedToMe: fromPiasters(toMe),
-      iOwe: fromPiasters(iOwe + extra),
+      owedToMe: fromPiasters(toMe + checkIn),
+      iOwe: fromPiasters(iOwe + extra + checkOut + tax + guaranteeUnposted),
       partyPayable: fromPiasters(iOwe),
-      extraPayable: fromPiasters(extra)
+      extraPayable: fromPiasters(extra),
+      openCheckIn: fromPiasters(checkIn),
+      openCheckOut: fromPiasters(checkOut),
+      taxPayable: fromPiasters(tax),
+      guaranteeUnposted: fromPiasters(guaranteeUnposted)
     };
   }
 
@@ -1621,7 +1964,7 @@
     today = today || todayStr();
     const buckets = { current: 0, d30: 0, d60: 0, d90: 0, over90: 0 };
     for (const b of state.billings || []) {
-      if (b.kind !== 'client_cert' || b.status === 'rejected' || b.archived) continue;
+      if (b.kind !== 'client_cert' || b.status === 'rejected') continue;
       const rem = billingRemaining(state, b);
       if (!(rem > 0)) continue;
       const late = b.dueDate && b.dueDate 
@@ -1632,6 +1975,16 @@
       else if (late <= 60) buckets.d60 += amt;
       else if (late <= 90) buckets.d90 += amt;
       else buckets.over90 += amt;
+    }
+    for (const row of openCheckCommitments(state, 'in').values()) {
+      if (!(row.excess > 0)) continue;
+      const dueDate = row.check.dueDate;
+      const late = dueDate && dueDate < today ? daysBetween(dueDate, today) : 0;
+      if (late <= 0) buckets.current += row.excess;
+      else if (late <= 30) buckets.d30 += row.excess;
+      else if (late <= 60) buckets.d60 += row.excess;
+      else if (late <= 90) buckets.d90 += row.excess;
+      else buckets.over90 += row.excess;
     }
     for (const k of Object.keys(buckets)) buckets[k] = fromPiasters(buckets[k]);
     return buckets;
@@ -1670,11 +2023,15 @@
     { code: '1140', name: 'ضرائب مخصومة مقدمًا', type: 'asset' },
     { code: '1150', name: 'ضريبة قيمة مضافة (مدخلات)', type: 'asset' },
     { code: '1160', name: 'مخزون مواد بالمخازن والمواقع', type: 'asset' },
+    { code: '1170', name: 'غطاء خطابات ضمان لدى البنوك', type: 'asset' },
+    { code: '1180', name: 'أرصدة مدينة / دائنة أخرى', type: 'asset' },
     { code: '2010', name: 'الموردون', type: 'liability' },
     { code: '2020', name: 'مقاولو الباطن', type: 'liability' },
     { code: '2030', name: 'شيكات صادرة مستحقة', type: 'liability' },
     { code: '2040', name: 'احتجازات لمقاولي الباطن والموردين', type: 'liability' },
-    { code: '2050', name: 'ضرائب مستحقة', type: 'liability' },
+    { code: '2050', name: 'ضريبة قيمة مضافة مستحقة', type: 'liability' },
+    { code: '2051', name: 'ضريبة جدول مستحقة', type: 'liability' },
+    { code: '2052', name: 'خصم أرباح تجارية وصناعية مستحق', type: 'liability' },
     { code: '2060', name: 'أجور مستحقة', type: 'liability' },
     { code: '2070', name: 'مصروفات مستحقة', type: 'liability' },
     { code: '3010', name: 'رأس المال وتمويل المالك', type: 'equity' },
@@ -1704,8 +2061,31 @@
     if (p.kind === 'supplier') return '2010';
     if (p.kind === 'contractor') return '2020';
     if (p.kind === 'employee' || p.kind === 'worker') return '1120';
-    return '5020';
+    return '1180';
   }
+  function taxPayableDetails(state) {
+    const trial = trialBalance(accountantJournal(state || {}));
+    const bal = (code) => {
+      const row = trial.find(r => String(r.code) === code);
+      return row ? toPiasters(row.balance) : 0;
+    };
+    const vat = Math.max(0, -bal('2050') - Math.max(0, bal('1150')));
+    const rows = [
+      { code: '2050', label: 'ضريبة قيمة مضافة مستحقة بعد خصم المدخلات',
+        amount: fromPiasters(vat) },
+      { code: '2051', label: 'ضريبة جدول مستحقة',
+        amount: fromPiasters(Math.max(0, -bal('2051'))) },
+      { code: '2052', label: 'خصم أرباح تجارية وصناعية مستحق',
+        amount: fromPiasters(Math.max(0, -bal('2052'))) }
+    ];
+    rows.vat = rows[0].amount;
+    rows.schedule = rows[1].amount;
+    rows.withholding = rows[2].amount;
+    rows.total = fromPiasters(rows.reduce((sum, r) => sum + toPiasters(r.amount), 0));
+    return rows;
+  }
+  const taxPayablePiasters = (state) =>
+    taxPayableDetails(state).reduce((sum, r) => sum + toPiasters(r.amount), 0);
   const CHART_TYPES = { asset: 'أصول', liability: 'خصوم', equity: 'حقوق ملكية',
     revenue: 'إيرادات', expense: 'مصروفات' };
   /* دليل الحسابات الفعّال (v23): الحسابات النظامية ثابتة الكود
@@ -1757,6 +2137,12 @@
       return 'الحساب ما ينفعش يكون تابع لنفسه';
     if (item.parentCode && !chart.some(c => c.code === String(item.parentCode).trim()))
       return 'الحساب الرئيسي اللي اخترته مش موجود في الدليل';
+    if (existing && existing.id && chartAccountUsed(state, existing.code)) {
+      if (code !== String(existing.code))
+        return 'الحساب ده مستخدم في قيود فعلًا — كوده ما يتغيرش عشان القيود القديمة ما تختفيش. اعمل حساب جديد للاستخدام الجاي';
+      if (existing.type && item.type !== existing.type)
+        return 'الحساب ده مستخدم في قيود فعلًا — تصنيفه ما يتغيرش بأثر رجعي عشان قائمة الدخل والمركز المالي ما يتلخبطوش. اعمل حساب جديد بالتصنيف الصح';
+    }
     return null;
   }
   function chartAccountUsed(state, code) {
@@ -1778,25 +2164,165 @@
     return null;
   }
   /* قوائم مالية من ميزان المراجعة (v23، وضع المحاسب) */
-  function financialStatements(state) {
+  function financialStatements(state, opts) {
+    opts = opts || {};
     const chart = effectiveChart(state);
     const typeOf = (code) => (chart.find(c => c.code === String(code)) || {}).type || 'expense';
-    const trial = trialBalance(accountantJournal(state || {}));
+    const allJournal = accountantJournal(state || {});
+    const to = isDateStr(String(opts.to || '').slice(0, 10)) ? String(opts.to).slice(0, 10) : '';
+    const from = isDateStr(String(opts.from || '').slice(0, 10)) ? String(opts.from).slice(0, 10) : '';
+    const cumulativeJournal = to
+      ? allJournal.filter(e => String(e.date || '').slice(0, 10) <= to) : allJournal;
+    const periodJournal = allJournal.filter(e => {
+      const d = String(e.date || '').slice(0, 10);
+      return (!from || d >= from) && (!to || d <= to);
+    });
+    const trial = trialBalance(cumulativeJournal);
+    const periodTrial = trialBalance(periodJournal);
     const groups = { asset: [], liability: [], equity: [], revenue: [], expense: [] };
-    for (const r of trial) groups[typeOf(r.code)].push(r);
+    for (const r of trial) {
+      const originalType = typeOf(r.code);
+      let presentationType = originalType;
+      if (originalType === 'asset' && toPiasters(r.balance) < 0)
+        presentationType = 'liability';
+      else if (originalType === 'liability' && toPiasters(r.balance) > 0)
+        presentationType = 'asset';
+      groups[presentationType].push(Object.assign({}, r, {
+        originalType, presentationType,
+        presentationBalance: presentationType === 'liability' ||
+          presentationType === 'equity' || presentationType === 'revenue'
+          ? fromPiasters(-toPiasters(r.balance)) : r.balance
+      }));
+    }
+    const periodGroups = { revenue: [], expense: [] };
+    for (const r of periodTrial) {
+      const t = typeOf(r.code);
+      if (t === 'revenue' || t === 'expense') periodGroups[t].push(r);
+    }
+    if (from || to) {
+      groups.revenue = periodGroups.revenue;
+      groups.expense = periodGroups.expense;
+    }
     const sumBal = (rows) => fromPiasters(rows.reduce((s2, r) => s2 + toPiasters(r.balance), 0));
-    const revenue = fromPiasters(-groups.revenue.reduce((s2, r) => s2 + toPiasters(r.balance), 0));
-    const expenses = sumBal(groups.expense);
+    const revenue = fromPiasters(-periodGroups.revenue.reduce((s2, r) => s2 + toPiasters(r.balance), 0));
+    const expenses = sumBal(periodGroups.expense);
     const netProfit = money(revenue - expenses);
-    const assets = sumBal(groups.asset);
-    const liabilities = fromPiasters(-groups.liability.reduce((s2, r) => s2 + toPiasters(r.balance), 0));
-    const equity = fromPiasters(-groups.equity.reduce((s2, r) => s2 + toPiasters(r.balance), 0));
-    return { trial, groups, revenue, expenses, netProfit, assets, liabilities,
-      equity, equityWithProfit: money(equity + netProfit),
-      balanced: Math.abs(assets - (liabilities + equity + netProfit)) < 0.005 };
+    const cumulativeRevenue = fromPiasters(-trial
+      .filter(r => typeOf(r.code) === 'revenue')
+      .reduce((s2, r) => s2 + toPiasters(r.balance), 0));
+    const cumulativeExpenses = sumBal(trial.filter(r => typeOf(r.code) === 'expense'));
+    const cumulativeNetProfit = money(cumulativeRevenue - cumulativeExpenses);
+    const assets = fromPiasters(groups.asset.reduce((s2, r) =>
+      s2 + Math.abs(toPiasters(r.balance)), 0));
+    const liabilities = fromPiasters(groups.liability.reduce((s2, r) =>
+      s2 + Math.abs(toPiasters(r.balance)), 0));
+    const equity = fromPiasters(-trial
+      .filter(r => typeOf(r.code) === 'equity')
+      .reduce((s2, r) => s2 + toPiasters(r.balance), 0));
+    const parentAggregates = [];
+    for (const parent of chart) {
+      const children = chart.filter(c => String(c.parentCode || '') === String(parent.code));
+      if (!children.length) continue;
+      const childRows = trial.filter(r =>
+        children.some(c => String(c.code) === String(r.code)));
+      const own = trial.find(r => String(r.code) === String(parent.code));
+      parentAggregates.push({
+        code: parent.code, account: parent.name, type: parent.type,
+        ownBalance: own ? own.balance : 0,
+        childrenBalance: sumBal(childRows),
+        balance: fromPiasters(toPiasters(own ? own.balance : 0) +
+          childRows.reduce((s2, r) => s2 + toPiasters(r.balance), 0)),
+        children: childRows
+      });
+    }
+    return { trial, periodTrial, groups, revenue, expenses, netProfit,
+      cumulativeRevenue, cumulativeExpenses, cumulativeNetProfit,
+      assets, liabilities, equity,
+      equityWithProfit: money(equity + cumulativeNetProfit),
+      parentAggregates, from, to,
+      balanced: Math.abs(assets - (liabilities + equity + cumulativeNetProfit)) < 0.005 };
   }
 
   /* بناء قيد متوازن من عملية. يرجع {date, voucherNo, description, lines:[{code,account,debit,credit}]} */
+  function fxBookAdjustments(state) {
+    const adjustments = new Map();
+    const books = new Map();
+    const rates = (state && state.settings && state.settings.fxRates) || {};
+    for (const acc of (state && state.accounts) || []) {
+      if (isEgpAccount(acc)) continue;
+      const qty = toPiasters(acc.openingBalance || 0);
+      const rate = Number(rates[currencyCodeOf(acc)]) || 0;
+      books.set(acc.id, { qty, egp: Math.round(qty * rate) });
+    }
+    const bookFor = (accountId) => {
+      if (!books.has(accountId)) books.set(accountId, { qty: 0, egp: 0 });
+      return books.get(accountId);
+    };
+    const outflowBook = (accountId, qty, actualEgp, apply) => {
+      const book = bookFor(accountId);
+      let value;
+      if (book.qty > 0 && qty >= book.qty) value = book.egp;
+      else if (book.qty > 0) value = Math.round(book.egp * qty / book.qty);
+      else value = actualEgp;
+      if (apply) { book.qty -= qty; book.egp -= value; }
+      return value;
+    };
+    const events = [];
+    for (const tx of (state && state.transactions) || [])
+      events.push({ date: tx.date || '', sort: tx.voucherNo || '', id: tx.id || '', tx });
+    for (const adv of (state && state.advances) || []) {
+      if (advanceCashPosted(adv) && adv.accountId)
+        events.push({ date: adv.date || '', sort: adv.voucherNo || '', id: adv.id || '',
+          advance: adv, settlement: null });
+      for (const st of advanceSettlementsRaw(adv))
+        if (st.type === 'cash_return' && !st.legacySettlement)
+          events.push({ date: st.date || adv.date || '', sort: adv.voucherNo || '',
+            id: (adv.id || '') + ':' + (st.id || ''), advance: adv, settlement: st });
+    }
+    events.sort((a, b) => String(a.date).localeCompare(String(b.date)) ||
+      String(a.sort).localeCompare(String(b.sort)) ||
+      String(a.id).localeCompare(String(b.id)));
+    for (const ev of events) {
+      if (ev.advance) {
+        const accountId = ev.settlement
+          ? (ev.settlement.accountId || ev.advance.accountId) : ev.advance.accountId;
+        const acc = byId(state.accounts, accountId);
+        if (!acc || isEgpAccount(acc)) continue;
+        const amount = ev.settlement ? ev.settlement.amount : ev.advance.amount;
+        const qty = toPiasters(amount);
+        const book = bookFor(accountId);
+        if (ev.settlement) { book.qty += qty; book.egp += qty; }
+        else outflowBook(accountId, qty, qty, true);
+        continue;
+      }
+      const tx = ev.tx;
+      const apply = !tx.cancelled;
+      const adj = { lineBook: new Map(), gain: 0, loss: 0 };
+      (tx.lines || []).forEach((line, index) => {
+        const acc = byId(state.accounts, line.accountId);
+        if (!acc || isEgpAccount(acc)) return;
+        const qty = toPiasters(line.amount);
+        const actual = toPiasters(lineEgpAmount(state, line));
+        const isIn = tx.kind === 'receipt' || tx.kind === 'owner_in' ||
+          (tx.kind === 'transfer' && line.dir === 'in');
+        if (isIn) {
+          if (apply) {
+            const book = bookFor(line.accountId);
+            book.qty += qty; book.egp += actual;
+          }
+        } else {
+          const value = outflowBook(line.accountId, qty, actual, apply);
+          adj.lineBook.set(index, value);
+          if (tx.kind !== 'transfer') {
+            if (actual > value) adj.loss += actual - value;
+            else if (value > actual) adj.gain += value - actual;
+          }
+        }
+      });
+      adjustments.set(tx.id, adj);
+    }
+    return adjustments;
+  }
   function buildJournal(state, tx) {
     const lines = [];
     const add = (code, debit, credit) => {
@@ -1804,40 +2330,58 @@
       lines.push({ code, account: chartNameOf(state, code), debit: money(debit), credit: money(credit) });
     };
     const isRetentionRelease = tx.sourceRef && tx.sourceRef.type === 'retentionRelease';
+    const taxCodeOf = (al) => {
+      if (['2050', '2051', '2052', '1140'].includes(String(al.taxAccountCode || '')))
+        return String(al.taxAccountCode);
+      if (al.taxType === 'schedule') return '2051';
+      if (al.taxType === 'withholding') return '2052';
+      if (al.taxType === 'prepaid') return '1140';
+      return '2050';
+    };
     const allocCode = (al, isReceipt) => {
+      if (isTaxSettlementAllocation(tx, al)) return taxCodeOf(al);
       if (isRetentionRelease) return isReceipt ? '1130' : '2040';
       if (allocationIsDirect(state, tx, al)) {
         if (isReceipt) return '4040';
-        const category = String(al.category || tx.category || '').trim();
-        if (!al.projectId || category === 'إيجارات' || category === 'إيجار مقر' ||
-            category === 'مصروفات إدارية' || category === 'ضرائب ورسوم')
-          return '5020';
-        return '5010';
+        return al.projectId ? '5010' : '5020';
       }
       return al.partyId ? partyCodeFor(state, al.partyId)
         : (al.projectId ? (isReceipt ? '4010' : '5010') : '5020');
     };
-    /* القيد بالجنيه دائمًا: سطر حساب بعملة غير الجنيه يدخل بقيمته
-     * المحولة بسعر التحويل اليدوي المكتوب على السطر (v13) */
     const egp = (l) => lineEgpAmount(state, l);
+    const hasForeign = (tx.lines || []).some(l => {
+      const acc = byId(state.accounts, l.accountId);
+      return acc && !isEgpAccount(acc);
+    });
+    const fx = hasForeign ? fxBookAdjustments(state).get(tx.id) : null;
+    const cashOutEgp = (line, index) => fx && fx.lineBook.has(index)
+      ? fromPiasters(fx.lineBook.get(index)) : egp(line);
     if (tx.kind === 'receipt') {
       for (const l of tx.lines || []) add(accountCodeFor(state, l.accountId), egp(l), 0);
       for (const al of tx.allocations || []) add(allocCode(al, true), 0, al.amount);
     } else if (tx.kind === 'payment') {
       for (const al of tx.allocations || []) add(allocCode(al, false), al.amount, 0);
-      for (const l of tx.lines || []) add(accountCodeFor(state, l.accountId), 0, egp(l));
+      (tx.lines || []).forEach((l, i) =>
+        add(accountCodeFor(state, l.accountId), 0, cashOutEgp(l, i)));
+      if (fx && fx.loss > 0) add('5040', fromPiasters(fx.loss), 0);
+      if (fx && fx.gain > 0) add('4030', 0, fromPiasters(fx.gain));
     } else if (tx.kind === 'transfer') {
-      let inEgp = 0, outEgp = 0;
-      for (const l of tx.lines || []) {
-        if (l.dir === 'in') { add(accountCodeFor(state, l.accountId), egp(l), 0); inEgp += toPiasters(egp(l)); }
-        else { add(accountCodeFor(state, l.accountId), 0, egp(l)); outEgp += toPiasters(egp(l)); }
-      }
+      let inEgp = 0, outBook = 0;
+      (tx.lines || []).forEach((l, i) => {
+        if (l.dir === 'in') {
+          add(accountCodeFor(state, l.accountId), egp(l), 0);
+          inEgp += toPiasters(egp(l));
+        } else {
+          const value = cashOutEgp(l, i);
+          add(accountCodeFor(state, l.accountId), 0, value);
+          outBook += toPiasters(value);
+        }
+      });
       const srcLine = (tx.lines || []).find(l => l.dir !== 'in');
       const feeEgp = tx.fee ? lineEgpAmount(state,
         { accountId: srcLine && srcLine.accountId, amount: tx.fee, fxRate: srcLine && srcLine.fxRate }) : 0;
       if (tx.fee) add('5030', feeEgp, 0);
-      /* فرق التحويل بين عملتين = فروق عملة (ربح/خسارة) عشان القيد يتوازن */
-      const diff = inEgp + toPiasters(feeEgp) - outEgp;
+      const diff = inEgp + toPiasters(feeEgp) - outBook;
       if (diff > 0) add('4030', 0, fromPiasters(diff));
       else if (diff < 0) add('5040', fromPiasters(-diff), 0);
     } else if (tx.kind === 'owner_in') {
@@ -1847,9 +2391,11 @@
     } else if (tx.kind === 'owner_out') {
       const total = (tx.lines || []).reduce((s2, l) => s2 + egp(l), 0);
       add('3020', total, 0);
-      for (const l of tx.lines || []) add(accountCodeFor(state, l.accountId), 0, egp(l));
+      (tx.lines || []).forEach((l, i) =>
+        add(accountCodeFor(state, l.accountId), 0, cashOutEgp(l, i)));
+      if (fx && fx.loss > 0) add('5040', fromPiasters(fx.loss), 0);
+      if (fx && fx.gain > 0) add('4030', 0, fromPiasters(fx.gain));
     }
-    // دمج الأسطر لنفس الحساب
     const merged = {};
     for (const l of lines) {
       merged[l.code] = merged[l.code] || { code: l.code, account: l.account, debit: 0, credit: 0 };
@@ -2099,7 +2645,7 @@
         if (!a.partyId && !a.projectId && a.general !== true &&
             (tx.kind === 'receipt' || tx.kind === 'payment'))
           return 'في توزيعة من غير جهة ولا مشروع';
-        if (tx.requirePartyProject === true) {
+        if (tx.requirePartyProject === true && !isTaxSettlementAllocation(tx, a)) {
           const linkedGr = state && a.billingId ? byId(state.billings, a.billingId) : null;
           const goodsReceipt = !!(linkedGr && linkedGr.source === 'goods_receipt');
           if (!a.partyId)
@@ -2110,10 +2656,12 @@
         if (a.billingId != null && a.billingId !== '' && typeof a.billingId !== 'string')
           return 'ربط التوزيعة بالمستخلص مش صحيح';
         if (a.nature !== undefined && a.nature !== null &&
-            a.nature !== 'account' && a.nature !== 'direct')
-          return 'طبيعة التوزيعة مش صحيحة — اختار دفعة تحت الحساب أو مصروف/إيراد مباشر خلص';
-        if (a.nature === 'direct' && a.billingId)
-          return 'التوزيعة المباشرة ما بتتسددش على مستخلص / فاتورة — اختار دفعة تحت الحساب أو شيل ربط المستخلص';
+            !['account', 'direct', 'tax'].includes(a.nature))
+          return 'طبيعة التوزيعة مش صحيحة — اختار دفعة تحت الحساب أو مصروف/إيراد مباشر خلص أو سداد ضرائب مستحقة';
+        if ((a.nature === 'direct' || isTaxSettlementAllocation(tx, a)) && a.billingId)
+          return 'التوزيعة المباشرة / سداد الضرائب ما يتسددش على مستخلص / فاتورة — اختار دفعة تحت الحساب أو شيل ربط المستخلص';
+        if (isTaxSettlementAllocation(tx, a) && tx.kind !== 'payment' && tx.kind !== 'receipt')
+          return 'سداد الضرائب يكون بسند صرف، واستردادها بسند قبض';
         if (state) {
           if (a.partyId) {
             const party = byId(state.parties, a.partyId);
@@ -2121,6 +2669,15 @@
             if (!options.allowArchivedRefs && isArchived(party) &&
                 !existingPartyIds.has(a.partyId))
               return 'جهة «' + (party.name || '') + '» مؤرشفة — استعدها الأول أو اختار جهة تانية';
+            if (tx.kind === 'payment' && allocationIsDirect(state, tx, a) &&
+                party.kind === 'supplier' &&
+                /مواد|مشتريات/.test(String(a.category || tx.category || ''))) {
+              const goodsOpen = (state.billings || []).some(b =>
+                isGoodsReceiptBilling(b) && b.partyId === a.partyId &&
+                b.status !== 'rejected' && billingRemaining(state, b) > 0.005);
+              if (goodsOpen)
+                return 'المورد ده عليه استلام مواد مخزن لسه مفتوح — الدفعة دي لازم تكون «دفعة تحت الحساب» وتتربط باستلام المواد، مش مصروف مباشر، عشان تكلفة المواد ما تتحسبش مرتين ومستحق المورد ما يفضلش مفتوح';
+            }
           }
           if (a.projectId) {
             const project = byId(state.projects, a.projectId);
@@ -2186,7 +2743,9 @@
           const paidElsewhere = billingBaselinePiasters(state, linked) +
             billingAllocationsPiasters(state, billingId,
               existingTx ? existingTx.id : tx.id) +
-            billingDeductionPiasters(state, billingId);
+            billingDeductionPiasters(state, billingId) +
+            billingSupplierReturnPiasters(state, billingId) +
+            billingPoolPiasters(state, linked, existingTx ? existingTx.id : tx.id);
           const thisAlloc = billingAllocInTx[billingId];
           const existingAlloc = existingTx
             ? (existingTx.allocations || [])
@@ -2607,11 +3166,11 @@
       if (cerr) fail('حساب دليل غير صالح في النسخة: ' + cerr);
     });
     (state.openingEntries || []).forEach(e => {
-      const oerr = validateOpeningEntry(e, state);
+      const oerr = validateOpeningEntry(e, state, { allowDisabled: true });
       if (oerr) fail('قيد افتتاحي غير صالح في النسخة: ' + oerr);
     });
     (state.manualEntries || []).forEach(e => {
-      const merr = validateManualEntry(e, state);
+      const merr = validateManualEntry(e, state, { allowDisabled: true });
       if (merr) fail('قيد يدوي غير صالح في النسخة: ' + merr);
     });
     if (state.settings && state.settings.closedThrough &&
@@ -2638,13 +3197,30 @@
       if (mv.projectId) ref('projects', mv.projectId, 'مشروع حركة مخزن');
       if (mv.locationId && mv.locationId !== 'main')
         ref('projects', mv.locationId, 'مخزن موقع حركة مخزن');
+      if (mv.toLocationId && mv.toLocationId !== 'main')
+        ref('projects', mv.toLocationId, 'مخزن وجهة حركة مخزن');
       if (mv.supplierId) ref('parties', mv.supplierId, 'مورد وارد مخزن');
       if (mv.billingId) ref('billings', mv.billingId, 'مستحق وارد مخزن');
       if (mv.receiptId) ref('goodsReceipts', mv.receiptId, 'إذن استلام حركة مخزن');
-      if (!['in', 'issue', 'return'].includes(mv.kind))
+      if (!['in', 'issue', 'return', 'transfer', 'supplier_return'].includes(mv.kind))
         fail('نوع حركة مخزن غير معروف في النسخة');
+      if (mv.kind === 'transfer' && !mv.toLocationId)
+        fail('حركة تحويل مخزن في النسخة من غير مخزن وجهة');
+      if (mv.kind === 'supplier_return' && !mv.supplierId)
+        fail('مرتجع مواد للمورد في النسخة من غير مورد');
       if (!(Number(mv.qty) > 0)) fail('كمية حركة مخزن مش صحيحة في النسخة');
       if (!(Number(mv.amount) >= 0)) fail('قيمة حركة مخزن مش صحيحة في النسخة');
+    });
+    (state.guarantees || []).forEach(g => {
+      if (guaranteeCoverOf(g) < 0 || money(g.commission || 0) < 0)
+        fail('غطاء أو عمولة خطاب ضمان في النسخة برقم سالب');
+      if (g.guaranteeCashPosted === true && !g.accountId)
+        fail('خطاب ضمان مرحل نقديًا في النسخة من غير حساب بنك / خزينة');
+      if (g.accountId) ref('accounts', g.accountId, 'حساب خطاب ضمان');
+    });
+    (state.recurring || []).forEach(rec => {
+      if (rec.startPeriod && !/^\d{4}-(0[1-9]|1[0-2])$/.test(String(rec.startPeriod)))
+        fail('شهر بداية مصروف متكرر في النسخة مش صحيح');
     });
     const docLinesCheck = (doc, label) => {
       if (!Array.isArray(doc.lines) || !doc.lines.length) {
@@ -2998,7 +3574,8 @@
    * بيترفض طول ما السند الأول ساري. لو السند اتلغى، الترحيل
    * يبقى مسموح تاني. */
   function nextVoucherNo(state, kind) {
-    const prefix = kind === 'receipt' ? 'قبض' : kind === 'payment' ? 'صرف' : 'تحويل';
+    const prefix = kind === 'receipt' ? 'قبض' : kind === 'payment' ? 'صرف'
+      : kind === 'owner_in' ? 'صاحب-داخل' : kind === 'owner_out' ? 'صاحب-خارج' : 'تحويل';
     const max = (state.transactions || []).filter(t => t.kind === kind)
       .reduce((m, t) => {
         const n = parseInt(String(t.voucherNo || '').split('-').pop(), 10);
@@ -3031,7 +3608,7 @@
     if (check.status === 'bounced') return { error: 'الشيك ده رجع بدون رصيد — ما ينفعش يترحّل' };
     if (check.status === 'cancelled') return { error: 'الشيك ده ملغي — ما ينفعش يترحّل' };
     if (!(Number(check.amount) > 0)) return { error: 'مبلغ الشيك مش صحيح' };
-    const checkErr = validateCheck(state, check, check);
+    const checkErr = validateCheck(state, check, { existing: check, allowSettledStatus: true });
     if (checkErr) return { error: checkErr };
     const existing = activePostingTx(state, 'check', check.id);
     if (existing) return { error: 'الشيك ده اترحّل خلاص بسند ' + (existing.voucherNo || '') +
@@ -3049,9 +3626,8 @@
     if (!linked) {
       linked = (state.billings || [])
         .filter(b => b.partyId === check.partyId && b.status !== 'rejected' &&
-          !b.archived &&
           (isIn ? b.kind === 'client_cert' : b.kind !== 'client_cert') &&
-          (!check.projectId || b.projectId === check.projectId) &&
+          (!check.projectId || !b.projectId || b.projectId === check.projectId) &&
           billingRemaining(state, b) > 0)
         .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))[0] || null;
     }
@@ -3092,14 +3668,200 @@
   }
 
   const laborGross = (row) => money((Number(row && row.workers) || 0) * (Number(row && row.dailyWage) || 0));
-  const laborNet = (row) => money(toPiasters(laborGross(row)) / 100 - (Number(row && row.advances) || 0));
+  const laborGrossPiasters = (row) => toPiasters(laborGross(row));
+  function laborDeductionAllocations(state, opts) {
+    opts = opts || {};
+    const rows = [...((state && state.labor) || [])]
+      .filter(r => !opts.unpostedOnly || !activePostingTx(state, 'labor', r.id))
+      .sort((a, b) =>
+      String(a.date || '').localeCompare(String(b.date || '')) ||
+      String(a.id || '').localeCompare(String(b.id || '')));
+    const capacity = new Map(rows.map(r => [r.id, laborGrossPiasters(r)]));
+    const byRow = new Map(rows.map(r => [r.id, 0]));
+    const bySettlement = new Map();
+    const settlements = [];
+    for (const adv of (state && state.advances) || []) {
+      for (const st of advanceSettlementsRaw(adv)) {
+        if (st.type !== 'deduction' || st.legacySettlement) continue;
+        if (deductionIsBillingSettlement(state, adv, st)) continue;
+        settlements.push({ adv, st, left: toPiasters(st.amount), matched: 0 });
+      }
+    }
+    settlements.sort((a, b) =>
+      String(a.st.date || a.adv.date || '').localeCompare(String(b.st.date || b.adv.date || '')) ||
+      String(a.st.id || '').localeCompare(String(b.st.id || '')));
+    const allocate = (item, row) => {
+      if (!row || !(item.left > 0)) return;
+      const room = capacity.get(row.id) || 0;
+      const take = Math.min(item.left, room);
+      if (!(take > 0)) return;
+      capacity.set(row.id, room - take);
+      byRow.set(row.id, (byRow.get(row.id) || 0) + take);
+      item.left -= take; item.matched += take;
+    };
+    for (const item of settlements)
+      if (item.st.laborId) allocate(item, rows.find(r => r.id === item.st.laborId));
+    for (const item of settlements) {
+      if (!(item.left > 0)) continue;
+      const projectId = item.st.projectId || item.adv.projectId || null;
+      const settleDate = String(item.st.date || item.adv.date || '').slice(0, 10);
+      const candidates = rows.filter(r =>
+        (r.projectId || null) === projectId &&
+        (!r.workerId || r.workerId === item.adv.partyId) &&
+        (capacity.get(r.id) || 0) > 0);
+      const ordered = candidates.slice().sort((a, b) => {
+        const aFuture = settleDate && a.date && String(a.date).slice(0, 10) > settleDate ? 1 : 0;
+        const bFuture = settleDate && b.date && String(b.date).slice(0, 10) > settleDate ? 1 : 0;
+        return aFuture - bFuture ||
+          String(a.date || '').localeCompare(String(b.date || '')) ||
+          String(a.id || '').localeCompare(String(b.id || ''));
+      });
+      for (const row of ordered) {
+        allocate(item, row);
+        if (!(item.left > 0)) break;
+      }
+    }
+    for (const item of settlements)
+      bySettlement.set(item.adv.id + ':' + (item.st.id || ''), item.matched);
+    return { byRow, bySettlement };
+  }
+  function laborDeductionPiasters(state, row) {
+    if (!state || !row) return 0;
+    return laborDeductionAllocations(state).byRow.get(row.id) || 0;
+  }
+  function laborNet(row, state) {
+    const gross = laborGrossPiasters(row);
+    const field = Math.min(gross, Math.max(0, toPiasters(row && row.advances)));
+    const matched = state ? laborDeductionPiasters(state, row) : 0;
+    return fromPiasters(Math.max(0, gross - Math.max(field, matched)));
+  }
+  function closedPeriodRestoreError(current, imported, closedThrough) {
+    if (!closedThrough) return null;
+    const dateFields = {
+      transactions: 'date', billings: 'date', advances: 'date',
+      checks: 'issueDate', labor: 'date', stockMoves: 'date',
+      goodsReceipts: 'date', retentionReleases: 'date',
+      openingEntries: 'date', manualEntries: 'date',
+      guarantees: 'issueDate', cashCounts: 'date',
+      purchaseRequests: 'date', quotations: 'date',
+      purchaseOrders: 'date', changeOrders: 'date'
+    };
+    const canon = (value) => {
+      if (Array.isArray(value)) return value.map(canon);
+      if (value && typeof value === 'object') {
+        const out = {};
+        for (const k of Object.keys(value).sort()) {
+          if (k === 'updated_at' || k === 'dataBase64') continue;
+          out[k] = canon(value[k]);
+        }
+        return out;
+      }
+      return value;
+    };
+    const closedRows = (state, table) => {
+      const field = dateFields[table];
+      return new Map((state[table] || [])
+        .filter(r => String(r[field] || r.date || '').slice(0, 10) <= closedThrough)
+        .map(r => [r.id, JSON.stringify(canon(r))]));
+    };
+    let changed = 0;
+    for (const table of Object.keys(dateFields)) {
+      const cur = closedRows(current || {}, table);
+      const imp = closedRows(imported || {}, table);
+      for (const [id, json] of cur)
+        if (imp.get(id) !== json) changed++;
+      for (const id of imp.keys())
+        if (!cur.has(id)) changed++;
+    }
+    const master = (state, table, fields) => new Map((state[table] || [])
+      .map(r => [r.id, fields.map(f => String(r[f] == null ? '' : r[f])).join('|')]));
+    for (const [table, fields] of [
+      ['accounts', ['openingBalance', 'currency', 'type']],
+      ['parties', ['openingBalance', 'kind']],
+      ['projects', ['contractValue', 'retentionPct', 'clientId', 'startDate']],
+      ['chartAccounts', ['code', 'name', 'type', 'active']]
+    ]) {
+      const cur = master(current || {}, table, fields);
+      const imp = master(imported || {}, table, fields);
+      for (const [id, value] of cur)
+        if (imp.has(id) && imp.get(id) !== value) changed++;
+    }
+    if (!changed) return null;
+    return 'النسخة دي هتغيّر ' + changed +
+      ' سجل/رصيد داخل الفترة المقفلة لحد ' + closedThrough +
+      ' — الاسترجاع اتوقف عشان الفترة المقفلة ما تتكتبش من ورا المحاسب. افتح الفترة بباسورد الفتح الأول لو الاسترجاع مقصود فعلًا، وبعدين ارجع اقفلها';
+  }
+  function overdraftWarnings(state, tx, existing) {
+    if (!tx || !['payment', 'transfer', 'owner_out'].includes(tx.kind)) return [];
+    const before = Object.assign({}, state, {
+      transactions: (state.transactions || []).filter(t => !existing || t.id !== existing.id)
+    });
+    const after = Object.assign({}, before, {
+      transactions: (before.transactions || []).concat([
+        Object.assign({}, tx, { id: tx.id || '__new__', cancelled: false })])
+    });
+    const ids = [...new Set((tx.lines || []).map(l => l.accountId).filter(Boolean))];
+    const out = [];
+    for (const id of ids) {
+      const acc = byId(state.accounts, id);
+      if (!acc || acc.type === 'check') continue;
+      const balBefore = accountBalance(before, id);
+      const balAfter = accountBalance(after, id);
+      if (balAfter < -0.005 && balAfter < balBefore - 0.005)
+        out.push({ accountId: id, accountName: acc.name || id,
+          before: balBefore, after: balAfter,
+          currency: currencyCodeOf(acc) });
+    }
+    return out;
+  }
+  function planLaborAdvanceSync(state, item, existing) {
+    const row = Object.assign({}, existing || {}, item || {});
+    if (!row.workerId) return { item: row, advances: [] };
+    const gross = laborGrossPiasters(row);
+    let desired = Math.min(gross, Math.max(0, toPiasters(row.advances)));
+    const stateWithRow = Object.assign({}, state, {
+      labor: (state.labor || []).filter(r => r.id !== row.id).concat([row])
+    });
+    const matched = laborDeductionPiasters(stateWithRow, row);
+    if (desired < matched) desired = matched;
+    row.advances = fromPiasters(desired);
+    if (desired === matched) return { item: row, advances: [] };
+    let need = desired - matched;
+    const updated = [];
+    const candidates = (state.advances || [])
+      .filter(a => a.partyId === row.workerId && advanceOpenPiasters(a) > 0)
+      .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+    for (const adv of candidates) {
+      if (!(need > 0)) break;
+      const take = Math.min(need, advanceOpenPiasters(adv));
+      const copy = JSON.parse(JSON.stringify(adv));
+      copy.settlements = advanceSettlementsRaw(copy).filter(st => !st.legacySettlement);
+      copy.settlements.push({
+        id: 'labor-sync-' + row.id + '-' + adv.id + '-' + copy.settlements.length,
+        date: row.date, amount: fromPiasters(take), type: 'deduction',
+        projectId: row.projectId || adv.projectId || null,
+        category: 'أجور عمال', laborId: row.id,
+        notes: 'خصم سلفة عامل من يومية ' + (row.date || '')
+      });
+      copy.settled = settledValue(copy);
+      updated.push(copy);
+      need -= take;
+    }
+    if (need > 0) {
+      const worker = byId(state.parties, row.workerId);
+      return { error: 'سلف يومية العامل «' + ((worker && worker.name) || '') +
+        '» المكتوبة ' + fmt(fromPiasters(desired)) +
+        ' جنيه أكبر من عهدته المفتوحة المسجلة — سجّل السلفة نفسها الأول من «السلف والعهد» أو قلّل مبلغ السلف في اليومية عشان العهدة واليومية يفضلوا مربوطين' };
+    }
+    return { item: row, advances: updated };
+  }
   function buildLaborPosting(state, row, opts) {
     opts = opts || {};
     if (!row) return { error: 'اليومية مش موجودة' };
     const existing = activePostingTx(state, 'labor', row.id);
     if (existing) return { error: 'اليومية دي اترحّلت خلاص بسند ' + (existing.voucherNo || '') +
       ' — لو عايز ترحّلها تاني إلغِ السند الأول', tx: existing };
-    const net = laborNet(row);
+    const net = laborNet(row, state);
     if (!(net > 0)) return { error: 'صافي اليومية صفر أو بالسالب (الأجور قد السلف أو أقل) — مفيش حاجة تتصرف' };
     const accErr = postingAccountError(state, opts.accountId);
     if (accErr) return { error: accErr };
@@ -3108,7 +3870,7 @@
       date: postingDate(opts), kind: 'payment',
       description: 'يومية عمال' + (project ? ' — مشروع ' + project.name : '') +
         ' بتاريخ ' + (row.date || '') + ' (' + (row.workers || 0) + ' عامل' +
-        (Number(row.advances) > 0 ? '، بعد خصم سلف ' + fmt(row.advances) + ' جنيه' : '') + ')' +
+        (laborGross(row) - net > 0 ? '، بعد خصم سلف ' + fmt(laborGross(row) - net) + ' جنيه' : '') + ')' +
         (row.notes ? ' — ' + row.notes : ''),
       responsible: opts.responsible || '', category: 'أجور عمال',
       lines: [{ accountId: opts.accountId, method: defaultMethodForPlace(accountPlace(byId(state.accounts, opts.accountId)), opts.method), amount: net, ref: '' }],
@@ -3129,14 +3891,52 @@
     const day = Math.min(Math.max(1, Number(rec && rec.dayOfMonth) || 1), lastDay);
     return m[1] + '-' + m[2] + '-' + String(day).padStart(2, '0');
   }
+  function recurringPostedPeriods(state, rec) {
+    const periods = new Set(((rec && rec.postedPeriods) || [])
+      .filter(p => /^\d{4}-\d{2}$/.test(String(p || ''))));
+    for (const tx of (state && state.transactions) || [])
+      if (!tx.cancelled && tx.sourceRef && tx.sourceRef.type === 'recurring' &&
+          tx.sourceRef.id === (rec && rec.id)) {
+        if (tx.sourceRef.periodKey) periods.add(tx.sourceRef.periodKey);
+        for (const key of tx.sourceRef.periodKeys || [])
+          if (/^\d{4}-\d{2}$/.test(String(key || ''))) periods.add(key);
+      }
+    return periods;
+  }
   function recurringDueInfo(state, rec, today) {
     today = today || todayStr();
-    const periodKey = recurringPeriodKey(today);
+    const currentPeriodKey = recurringPeriodKey(today);
+    const postedPeriods = recurringPostedPeriods(state, rec);
+    let startPeriod = String((rec && (rec.startPeriod ||
+      (rec.startDate ? String(rec.startDate).slice(0, 7) : ''))) || '');
+    if (!/^\d{4}-\d{2}$/.test(startPeriod)) {
+      const posted = [...postedPeriods].sort();
+      startPeriod = posted.length ? posted[0] : currentPeriodKey;
+    }
+    const periods = [];
+    let cursor = startPeriod;
+    for (let guard = 0; guard < 600 && cursor <= currentPeriodKey; guard++) {
+      const dueDate = recurringDueDate(rec, cursor);
+      if (dueDate && dueDate <= today && !postedPeriods.has(cursor))
+        periods.push(cursor);
+      const y = Number(cursor.slice(0, 4)), m = Number(cursor.slice(5, 7));
+      const next = m === 12 ? (y + 1) + '-01'
+        : y + '-' + String(m + 1).padStart(2, '0');
+      if (next === cursor) break;
+      cursor = next;
+    }
+    const active = !!rec && rec.active !== false;
+    const duePeriods = active ? periods : [];
+    const periodKey = duePeriods[0] || currentPeriodKey;
     const dueDate = recurringDueDate(rec, periodKey);
     const postedTx = activePostingTx(state, 'recurring', rec && rec.id, periodKey);
-    const active = !!rec && rec.active !== false;
-    return { periodKey, dueDate, posted: !!postedTx, postedTx,
-      isDue: active && !postedTx && !!dueDate && dueDate <= today,
+    return { periodKey, currentPeriodKey, dueDate,
+      currentDueDate: recurringDueDate(rec, currentPeriodKey),
+      posted: postedPeriods.has(currentPeriodKey), postedTx,
+      periods: duePeriods, periodKeys: duePeriods,
+      count: duePeriods.length,
+      amountDue: money((Number(rec && rec.amount) || 0) * duePeriods.length),
+      isDue: active && duePeriods.length > 0,
       overdueDays: dueDate && dueDate < today ? daysBetween(dueDate, today) : 0 };
   }
   function buildRecurringPosting(state, rec, opts) {
@@ -3145,26 +3945,37 @@
     if (rec.active === false) return { error: 'المصروف ده موقوف — شغّله الأول لو عايز ترحّله' };
     if (!(Number(rec.amount) > 0)) return { error: 'مبلغ المصروف مش صحيح' };
     const date = postingDate(opts);
-    const periodKey = opts.periodKey || recurringPeriodKey(date);
-    const existing = activePostingTx(state, 'recurring', rec.id, periodKey);
-    if (existing) return { error: 'مصروف «' + (rec.name || '') + '» اترحّل خلاص لشهر ' + periodKey +
-      ' بسند ' + (existing.voucherNo || '') + ' — الترحيل المكرر ممنوع', tx: existing };
+    const dueInfo = recurringDueInfo(state, rec, date);
+    const periodKeys = opts.periodKey ? [opts.periodKey]
+      : (dueInfo.periodKeys && dueInfo.periodKeys.length ? dueInfo.periodKeys : [dueInfo.periodKey]);
+    const periodKey = periodKeys[0];
+    if (!/^\d{4}-\d{2}$/.test(String(periodKey || '')))
+      return { error: 'شهر المصروف المتكرر مش صحيح' };
+    if (recurringDueDate(rec, periodKey) > date && !opts.allowFuturePeriod)
+      return { error: 'مصروف «' + (rec.name || '') + '» لشهر ' + periodKey +
+        ' لسه ما جاش ميعاده — ما ينفعش يترحّل قبل الاستحقاق' };
+    for (const key of periodKeys) {
+      const existing = activePostingTx(state, 'recurring', rec.id, key);
+      if (existing) return { error: 'مصروف «' + (rec.name || '') + '» اترحّل خلاص لشهر ' + key +
+        ' بسند ' + (existing.voucherNo || '') + ' — الترحيل المكرر ممنوع', tx: existing };
+    }
     const accErr = postingAccountError(state, opts.accountId);
     if (accErr) return { error: accErr };
     const tx = {
       date, kind: 'payment',
-      description: 'مصروف متكرر: ' + (rec.name || '') + ' — شهر ' + periodKey,
+      description: 'مصروف متكرر: ' + (rec.name || '') +
+        (periodKeys.length > 1 ? ' — شهور ' + periodKeys.join('، ') : ' — شهر ' + periodKey),
       responsible: opts.responsible || '', category: rec.category || 'مصروفات إدارية',
       lines: [{ accountId: opts.accountId, method: defaultMethodForPlace(accountPlace(byId(state.accounts, opts.accountId)), opts.method),
-        amount: money(rec.amount), ref: '' }],
-      allocations: [{ partyId: null, projectId: rec.projectId || null, billingId: null,
+        amount: money(Number(rec.amount) * periodKeys.length), ref: '' }],
+      allocations: [{ partyId: rec.partyId || null, projectId: rec.projectId || null, billingId: null,
         category: rec.category || 'مصروفات إدارية', nature: 'direct',
-        amount: money(rec.amount), general: !rec.projectId }],
-      sourceRef: { type: 'recurring', id: rec.id, periodKey }, cancelled: false
+        amount: money(Number(rec.amount) * periodKeys.length), general: !rec.projectId }],
+      sourceRef: { type: 'recurring', id: rec.id, periodKey, periodKeys }, cancelled: false
     };
     const verr = validateVoucher(tx, state, { allowOrphanSourceRef: true, allowArchivedRefs: true });
     if (verr) return { error: verr };
-    return { tx, periodKey };
+    return { tx, periodKey, periodKeys };
   }
 
   /* تعديل سجل اترحّل خلاص: الحقول اللي بني عليها السند ما تتغيرش
@@ -3190,11 +4001,11 @@
         return 'اليومية دي اترحّلت واتصرفت خلاص — ما ينفعش تغيّر أرقامها. إلغِ سند الترحيل الأول لو لازم تعدّل';
     }
     if (table === 'recurring') {
-      const posted = (state.transactions || []).some(t => !t.cancelled &&
-        t.sourceRef && t.sourceRef.type === 'recurring' && t.sourceRef.id === existing.id);
-      if (posted && (amountChanged('amount') || changed('projectId') ||
-          changed('category')))
-        return 'المصروف المتكرر ده اترحّل قبل كده — تغيير مبلغه أو مشروعه هيأثر على الشهور الجاية بس، وسندات الشهور اللي فاتت ثابتة. لو قصدك تصحيح شهر فات، إلغِ سند ترحيله الأول';
+      const posted = recurringPostedPeriods(state, existing);
+      const newStart = String(item.startPeriod ||
+        (item.startDate ? String(item.startDate).slice(0, 7) : '') || '');
+      if (posted.size && newStart && [...posted].some(p => p < newStart))
+        return 'المصروف المتكرر ده اترحّل لشهور قبل تاريخ البداية الجديد — ما ينفعش تنقل بدايته بعدها عشان الشهور المستحقة ما تختفيش';
     }
     return null;
   }
@@ -3276,10 +4087,10 @@
       view: 'checks' });
 
     const dueLabor = (state.labor || []).filter(r =>
-      r.date && r.date <= today && laborNet(r) > 0 && !isPosted(state, 'labor', r.id));
+      r.date && r.date <= today && laborNet(r, state) > 0 && !isPosted(state, 'labor', r.id));
     if (dueLabor.length) alerts.push({ type: 'labor_due', severity: 'amber',
       count: dueLabor.length,
-      amount: fromPiasters(dueLabor.reduce((s, r) => s + toPiasters(laborNet(r)), 0)),
+      amount: fromPiasters(dueLabor.reduce((s, r) => s + toPiasters(laborNet(r, state)), 0)),
       dueDate: dueLabor.slice().sort((a, b) => String(a.date).localeCompare(String(b.date)))[0].date,
       view: 'labor' });
 
@@ -3288,13 +4099,14 @@
       .filter(x => x.info.isDue);
     if (dueRecurring.length) alerts.push({ type: 'recurring_due', severity: 'amber',
       count: dueRecurring.length,
-      amount: fromPiasters(dueRecurring.reduce((s, x) => s + toPiasters(x.rec.amount), 0)),
+      amount: fromPiasters(dueRecurring.reduce((s, x) => s + toPiasters(x.info.amountDue), 0)),
       dueDate: dueRecurring.map(x => x.info.dueDate).sort()[0],
       view: 'recurring' });
 
-    const expiredG = (state.guarantees || []).filter(g => g.expiryDate && g.expiryDate < today);
+    const expiredG = (state.guarantees || []).filter(g =>
+      guaranteeIsActive(g) && g.expiryDate && g.expiryDate < today);
     const soonG = (state.guarantees || []).filter(g =>
-      g.expiryDate && g.expiryDate >= today && g.expiryDate <= gSoon);
+      guaranteeIsActive(g) && g.expiryDate && g.expiryDate >= today && g.expiryDate <= gSoon);
     if (expiredG.length) alerts.push({ type: 'guarantee_expired', severity: 'red',
       count: expiredG.length, amount: sumAmt(expiredG),
       dueDate: expiredG.slice().sort((a, b) => String(a.expiryDate).localeCompare(String(b.expiryDate)))[0].expiryDate,
@@ -3407,7 +4219,9 @@
     const rows = baseBoqItems(state, projectId).map(b => ({
       id: b.id, projectId, description: b.description || '', unit: b.unit || '',
       baseQuantity: qtyRound(b.quantity), quantity: qtyRound(b.quantity),
-      unitPrice: money(b.unitPrice), fromChangeOrder: false, changeQty: 0
+      unitPrice: money(b.unitPrice), fromChangeOrder: false, changeQty: 0,
+      layers: [{ qty: qtyRound(b.quantity), unitPrice: money(b.unitPrice),
+        source: 'base' }]
     }));
     const byBoqId = {};
     rows.forEach(r => { byBoqId[r.id] = r; });
@@ -3418,14 +4232,17 @@
           const r = byBoqId[l.boqItemId];
           r.quantity = qtyRound(r.quantity + dq);
           r.changeQty = qtyRound(r.changeQty + dq);
-          if (Number(l.unitPrice) > 0 && dq !== 0 && Number(l.unitPrice) !== r.unitPrice)
-            r.changeValue = money((r.changeValue || 0) + dq * Number(l.unitPrice));
+          r.changeValue = money((r.changeValue || 0) + dq * Number(l.unitPrice || 0));
+          r.layers.push({ qty: dq, unitPrice: money(l.unitPrice),
+            source: 'changeOrder', changeOrderId: co.id });
         } else if (!l.boqItemId) {
           rows.push({
             id: 'co:' + co.id + ':' + i, projectId,
             description: l.description || 'بند من أمر تغيير', unit: l.unit || '',
             baseQuantity: 0, quantity: dq, unitPrice: money(l.unitPrice),
-            fromChangeOrder: true, changeOrderId: co.id, changeQty: dq
+            fromChangeOrder: true, changeOrderId: co.id, changeQty: dq,
+            layers: [{ qty: dq, unitPrice: money(l.unitPrice),
+              source: 'changeOrder', changeOrderId: co.id }]
           });
         }
       });
@@ -3439,6 +4256,23 @@
             ? r.changeValue : r.changeQty * r.unitPrice));
     }
     return rows;
+  }
+  function boqExecutedValue(row, executedQty) {
+    const qty = Math.max(0, qtyRound(executedQty));
+    if (!(qty > 0)) return 0;
+    const layers = row.layers || [{ qty: row.quantity, unitPrice: row.unitPrice }];
+    if (layers.some(l => qtyRound(l.qty) < 0)) {
+      if (!(row.quantity > 0)) return 0;
+      return money(toPiasters(row.total) * qty / row.quantity / 100);
+    }
+    let left = qty, total = 0;
+    for (const layer of layers) {
+      if (!(left > 0)) break;
+      const take = Math.min(left, Math.max(0, qtyRound(layer.qty)));
+      total += toPiasters(money(take * Number(layer.unitPrice || 0)));
+      left = qtyRound(left - take);
+    }
+    return fromPiasters(total);
   }
   const boqTotal = (state, projectId) =>
     fromPiasters(effectiveBoqItems(state, projectId).reduce((s, r) => s + toPiasters(r.total), 0));
@@ -3499,7 +4333,7 @@
     let totValue = 0, execValue = 0;
     const rows = effectiveBoqItems(state, projectId).map(r => {
       const ex = qtyRound(executed[r.id] || 0);
-      const exValue = money(ex * r.unitPrice);
+      const exValue = boqExecutedValue(r, ex);
       const remQty = qtyRound(r.quantity - ex);
       const remValue = money(r.total - exValue);
       totValue += toPiasters(r.total); execValue += toPiasters(exValue);
@@ -3704,7 +4538,8 @@
     let options = {};
     if (arg && typeof arg === 'object') {
       if (arg.existing || arg.allowLegacy !== undefined ||
-          arg.allowClosedPeriod !== undefined || arg.allowArchivedRefs !== undefined)
+          arg.allowClosedPeriod !== undefined || arg.allowArchivedRefs !== undefined ||
+          arg.allowSettledStatus !== undefined)
         options = arg;
       else options = { existing: arg };
     }
@@ -3784,6 +4619,17 @@
       const samt = Number(st.amount);
       if (!Number.isFinite(samt) || samt <= 0)
         return 'مبلغ تسوية السلفة لازم يكون أكبر من صفر';
+      if (!st.legacySettlement && String(st.date).slice(0, 10) <
+          String(item.date || '').slice(0, 10))
+        return 'تاريخ تسوية السلفة قبل تاريخ صرف السلفة نفسها — راجع التاريخ عشان العهدة ما تتسواش قبل ما تتاخد';
+      if (st.laborId) {
+        const labor = byId(state.labor, st.laborId);
+        if (!labor) return 'يومية العمال المرتبطة بتسوية السلفة مش موجودة';
+        if (labor.workerId && labor.workerId !== item.partyId)
+          return 'يومية العمال المرتبطة بالتسوية تبع عامل تاني';
+        if (st.type !== 'deduction')
+          return 'ربط التسوية بيومية عمال يكون في الخصم من المستحق بس';
+      }
       settledTotal += toPiasters(samt);
       const existingSt = existing
         ? advanceSettlementsRaw(existing).find(x => x.id === st.id) : null;
@@ -3840,8 +4686,12 @@
         otherDeduction += settlementPiasters(adv, 'deduction',
           { nonLegacy: true, billingId });
       }
+      const pool = billingPoolAllocationDetails(state, {
+        excludeSettlementIds: settlements.map(st => st.id).filter(Boolean)
+      }).allocated.get(billingId) || 0;
       const paidElsewhere = billingBaselinePiasters(state, billing) +
-        billingAllocationsPiasters(state, billingId) + otherDeduction;
+        billingAllocationsPiasters(state, billingId) + otherDeduction +
+        billingSupplierReturnPiasters(state, billingId) + pool;
       if (paidElsewhere + deductionByBilling[billingId] > net)
         return 'خصم العهدة أكبر من متبقي المستخلص المرتبط (' +
           fmt(fromPiasters(Math.max(0, net - paidElsewhere))) + ' جنيه)';
@@ -4005,6 +4855,10 @@
       const perr = postedEditError(state, 'checks', existing, item);
       if (perr) return perr;
     }
+    if (!options.allowSettledStatus &&
+        ['cleared', 'paid', 'cashed'].includes(item.status) &&
+        !isPosted(state, 'check', item.id))
+      return 'الشيك ما يبقاش «اتصرف» من الحالة بس — رحّله بزر الترحيل عشان الفلوس تتحرك فعلًا في الخزينة / البنك وكشف الجهة';
     return null;
   }
   function prepareCheck(state, raw, arg) {
@@ -4057,10 +4911,16 @@
       if (!Number.isFinite(n) || n < 0) return { error: 'في خصم أو ضريبة برقم مش صحيح — راجع الأرقام' };
       item[f] = money(n);
     }
-    const pct = Number(item.retentionPct || 0);
+    const retentionPctProvided = raw && raw.retentionPct !== undefined &&
+      raw.retentionPct !== null && String(raw.retentionPct).trim() !== '';
+    const pct = retentionPctProvided ? Number(raw.retentionPct) : 0;
     if (!Number.isFinite(pct) || pct < 0 || pct > 100)
       return { error: 'نسبة الاحتجاز لازم تكون بين صفر و100%' };
     item.retentionPct = pct;
+    if (item.taxType !== undefined && item.taxType !== null && item.taxType !== '' &&
+        !['vat', 'schedule', 'withholding', 'prepaid'].includes(item.taxType))
+      return { error: 'نوع الضريبة مش معروف — اختار قيمة مضافة أو ضريبة جدول أو خصم أرباح تجارية وصناعية' };
+    item.taxType = item.taxType || null;
 
     const lines = Array.isArray(item.certLines) ? item.certLines.filter(l => l &&
       (qtyRound(l.currentQty) !== 0 || String(l.description || '').trim())) : [];
@@ -4075,9 +4935,13 @@
         const cur = qtyRound(l.currentQty);
         if (!(cur > 0)) return { error: 'كمية التنفيذ الحالية لبند «' + row.description + '» لازم تكون أكبر من صفر' };
         l.description = row.description; l.unit = row.unit;
-        l.unitPrice = row.unitPrice; l.currentQty = cur;
+        l.currentQty = cur;
         l.previousQty = row.executedQty;
         l.cumulativeQty = qtyRound(row.executedQty + cur);
+        const layerValue = money(boqExecutedValue(row, l.cumulativeQty) -
+          boqExecutedValue(row, row.executedQty));
+        l.unitPrice = cur > 0 ? layerValue / cur : row.unitPrice;
+        l.layerValue = layerValue;
         if (l.cumulativeQty > row.quantity + 0.0005)
           return { error: 'كمية بند «' + row.description + '» هتعدّي كمية المقايسة: المنفذ قبل كده ' +
             row.executedQty + ' + الحالي ' + cur + ' = ' + l.cumulativeQty +
@@ -4110,16 +4974,27 @@
       }
     }
     if (!(item.gross >= 0)) return { error: 'قيمة المستخلص مش صحيحة' };
-    // الاحتجاز: نسبة المستخلص، وإلا نسبة المشروع، وإلا المبلغ المكتوب
+    /* الاحتجاز: النسبة المكتوبة صراحة تُحترم حتى لو صفر. لو
+     * الخانة فاضية، مستخلص العميل/المقاول ياخد نسبة المشروع،
+     * وفاتورة المورد ما تاخدهاش تلقائيًا. مبلغ احتجاز مكتوب
+     * من غير نسبة يفضل مبلغًا ثابتًا. */
     const project = item.projectId ? byId(state.projects, item.projectId) : null;
-    const effPct = pct > 0 ? pct : Number(project && project.retentionPct || 0);
-    if (effPct > 0) {
+    if (retentionPctProvided && pct > 0) {
+      item.retentionPct = pct;
+      item.retention = retentionAmountOf(item.gross, pct, 0);
+    } else if (Number(item.retention || 0) > 0) {
+      const ret = Number(item.retention || 0);
+      if (!Number.isFinite(ret) || ret < 0) return { error: 'مبلغ الاحتجاز مش صحيح' };
+      item.retentionPct = 0;
+      item.retention = money(ret);
+    } else if (item.kind !== 'supplier_invoice' &&
+        Number(project && project.retentionPct || 0) > 0) {
+      const effPct = Number(project.retentionPct);
       item.retentionPct = effPct;
       item.retention = retentionAmountOf(item.gross, effPct, 0);
     } else {
-      const ret = Number(item.retention || 0);
-      if (!Number.isFinite(ret) || ret < 0) return { error: 'مبلغ الاحتجاز مش صحيح' };
-      item.retention = money(ret);
+      item.retentionPct = 0;
+      item.retention = 0;
     }
     item.net = money(item.gross - item.retention - item.taxWithheld -
       item.penalty - item.materialsDeduction + item.vat);
@@ -4131,7 +5006,9 @@
      * مستخلص اتدفع منه، ولا حالة paid يدوية تخفي متبقيًا. */
     const paidUncapped = billingBaselinePiasters(state, item) +
       billingAllocationsPiasters(state, item.id) +
-      billingDeductionPiasters(state, item.id);
+      billingDeductionPiasters(state, item.id) +
+      billingSupplierReturnPiasters(state, item.id) +
+      billingPoolPiasters(state, existing || item);
     if (toPiasters(item.net) < paidUncapped &&
         (!existing || toPiasters(item.net) < toPiasters(billingNetOf(existing))))
       return { error: 'صافي المستخلص (' + fmt(item.net) +
@@ -4171,41 +5048,9 @@
    * يقفل الأجور المستحقة 2060 بدل ما يعد التكلفة مرتين. بعد
    * ترحيل اليومية يرجع الخصم لتكلفة المشروع مع صافي السند. */
   function deductionAccrualMatchedPiasters(state, targetAdv, targetSt) {
-    const capacities = [...((state && state.labor) || [])]
-      .filter(r => !activePostingTx(state, 'labor', r.id))
-      .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) ||
-        String(a.id || '').localeCompare(String(b.id || '')))
-      .map(r => ({ workerId: r.workerId || null, projectId: r.projectId || null,
-        date: r.date || '',
-        left: Math.max(0, toPiasters(laborGross(r))) }));
-    const settlements = [];
-    for (const adv of (state && state.advances) || []) {
-      for (const st of advanceSettlementsRaw(adv)) {
-        if (st.type !== 'deduction' || st.legacySettlement) continue;
-        if (deductionIsBillingSettlement(state, adv, st)) continue;
-        settlements.push({ adv, st });
-      }
-    }
-    settlements.sort((a, b) =>
-      String(a.st.date || a.adv.date || '').localeCompare(String(b.st.date || b.adv.date || '')) ||
-      String(a.st.id || '').localeCompare(String(b.st.id || '')));
-    for (const item of settlements) {
-      let left = toPiasters(item.st.amount), matched = 0;
-      const projectId = item.st.projectId || item.adv.projectId || null;
-      for (const cap of capacities) {
-        if (left <= 0) break;
-        if (cap.projectId !== projectId || !(cap.left > 0)) continue;
-        const settleDate = item.st.date || item.adv.date || '';
-        if (cap.date && settleDate && settleDate < cap.date) continue;
-        if (cap.workerId && cap.workerId !== item.adv.partyId) continue;
-        const take = Math.min(left, cap.left);
-        cap.left -= take; left -= take; matched += take;
-      }
-      if (item.adv === targetAdv && item.st === targetSt) return matched;
-      if (targetSt && item.st.id && item.st.id === targetSt.id &&
-          item.adv.id === targetAdv.id) return matched;
-    }
-    return 0;
+    if (!targetAdv || !targetSt) return 0;
+    return laborDeductionAllocations(state, { unpostedOnly: true })
+      .bySettlement.get(targetAdv.id + ':' + (targetSt.id || '')) || 0;
   }
   function buildAdvanceJournals(state, adv) {
     if (!adv) return [];
@@ -4320,6 +5165,7 @@
       add('1110', net, 0);
       add('1130', b.retention || 0, 0);
       add('1140', b.taxWithheld || 0, 0);
+      add('4020', money((b.penalty || 0) + (b.materialsDeduction || 0)), 0);
       add('4010', 0, gross);
       add('2050', 0, b.vat || 0);
     } else {
@@ -4329,7 +5175,8 @@
       add('1150', b.vat || 0, 0);
       add(b.kind === 'contractor_cert' ? '2020' : '2010', 0, net);
       add('2040', 0, b.retention || 0);
-      add('2050', 0, b.taxWithheld || 0);
+      add(b.taxType === 'schedule' ? '2051'
+        : b.taxType === 'withholding' ? '2052' : '2050', 0, b.taxWithheld || 0);
       add('4020', 0, money((b.penalty || 0) + (b.materialsDeduction || 0)));
     }
     // مستخلص قديم أرقامه مش متسقة (صافي لا يساوي الإجمالي ناقص
@@ -4337,7 +5184,8 @@
     const totD = lines.reduce((x, l) => x + toPiasters(l.debit), 0);
     const totC = lines.reduce((x, l) => x + toPiasters(l.credit), 0);
     if (totD > totC) add('4020', 0, fromPiasters(totD - totC));
-    else if (totC > totD) add('5020', fromPiasters(totC - totD), 0);
+    else if (totC > totD) add(b.kind === 'client_cert' ? '4020' : '5020',
+      fromPiasters(totC - totD), 0);
     if (!lines.length) return null;
     const party = byId(state.parties, b.partyId);
     return {
@@ -4349,6 +5197,159 @@
       lines, billingId: b.id, derived: true
     };
   }
+  function openingBalanceReconciliation(state) {
+    state = state || {};
+    const expected = new Map();
+    const warnings = [];
+    const addExpected = (code, piasters) => {
+      if (!piasters) return;
+      expected.set(code, (expected.get(code) || 0) + piasters);
+    };
+    const rates = (state.settings && state.settings.fxRates) || {};
+    for (const acc of state.accounts || []) {
+      const opening = toPiasters(acc.openingBalance || 0);
+      if (!opening) continue;
+      if (isEgpAccount(acc)) addExpected(accountCodeFor(state, acc.id), opening);
+      else {
+        const rate = Number(rates[currencyCodeOf(acc)]) || 0;
+        if (!(rate > 0)) warnings.push('رصيد أول مدة حساب «' + (acc.name || '') +
+          '» بعملة ' + currencyLabel(currencyCodeOf(acc)) +
+          ' ومفيش سعر تحويل معلن له، فما دخلش القيد الافتتاحي المشتق');
+        else addExpected(accountCodeFor(state, acc.id), Math.round(opening * rate));
+      }
+    }
+    for (const party of state.parties || []) {
+      const opening = toPiasters(party.openingBalance || 0);
+      if (!opening) continue;
+      const debitBalance = (party.kind === 'client' ||
+        party.kind === 'employee' || party.kind === 'worker') ? opening : -opening;
+      addExpected(partyCodeFor(state, party.id), debitBalance);
+    }
+    for (const adv of state.advances || []) {
+      if (!isLegacyAdvance(adv)) continue;
+      const settlements = advanceSettlementsRaw(adv);
+      let legacySettled = settlements
+        .filter(st => st.legacySettlement)
+        .reduce((sum, st) => sum + toPiasters(st.amount), 0);
+      if (!settlements.length && toPiasters(adv.settled) > 0)
+        legacySettled = toPiasters(adv.settled);
+      addExpected('1120', Math.max(0, toPiasters(adv.amount) - legacySettled));
+    }
+    const manual = new Map();
+    for (const e of state.openingEntries || []) {
+      for (const l of e.lines || []) {
+        const code = String(l.code || '');
+        manual.set(code, (manual.get(code) || 0) +
+          toPiasters(l.debit) - toPiasters(l.credit));
+      }
+    }
+    const codes = [...new Set([...expected.keys(), ...manual.keys()])].sort();
+    const rows = codes.map(code => ({
+      code, account: chartNameOf(state, code),
+      expected: fromPiasters(expected.get(code) || 0),
+      manual: fromPiasters(manual.get(code) || 0),
+      recorded: fromPiasters(manual.get(code) || 0),
+      difference: fromPiasters((expected.get(code) || 0) - (manual.get(code) || 0))
+    }));
+    const hasManual = (state.openingEntries || []).length > 0;
+    const mismatch = rows.some(r => toPiasters(r.difference) !== 0);
+    if (hasManual && mismatch)
+      warnings.push('القيد الافتتاحي اليدوي مش مطابق لأرصدة أول مدة الحسابات والجهات والسلف القديمة — راجع فروق مطابقة الأرصدة الافتتاحية في وضع المحاسب');
+    const derivedUsed = !hasManual && [...expected.values()].some(v => v !== 0);
+    return { rows, warnings, hasManual, mismatch, derivedUsed, derived: derivedUsed };
+  }
+  function derivedOpeningJournalEntry(state) {
+    const rec = openingBalanceReconciliation(state);
+    if (rec.hasManual || !rec.derivedUsed) return null;
+    const lines = [];
+    let total = 0;
+    for (const row of rec.rows) {
+      const bal = toPiasters(row.expected);
+      if (!bal) continue;
+      total += bal;
+      lines.push({ code: row.code, account: row.account,
+        debit: bal > 0 ? fromPiasters(bal) : 0,
+        credit: bal < 0 ? fromPiasters(-bal) : 0 });
+    }
+    if (!lines.length) return null;
+    if (total !== 0) lines.push({ code: '3010',
+      account: chartNameOf(state, '3010'),
+      debit: total < 0 ? fromPiasters(-total) : 0,
+      credit: total > 0 ? fromPiasters(total) : 0 });
+    const dates = [];
+    for (const table of ['transactions', 'billings', 'advances', 'labor',
+        'stockMoves', 'goodsReceipts', 'checks', 'guarantees'])
+      for (const item of (state && state[table]) || []) {
+        const d = String(item.date || item.issueDate || '').slice(0, 10);
+        if (isDateStr(d)) dates.push(d);
+      }
+    dates.sort();
+    const openingDate = state && state.settings &&
+      isDateStr(String(state.settings.openingDate || '').slice(0, 10))
+      ? String(state.settings.openingDate).slice(0, 10)
+      : (dates[0] || todayStr());
+    return { date: openingDate, voucherNo: 'افتتاحي-مشتق',
+      description: 'أرصدة افتتاحية مشتقة من حسابات وجهات وسلف قديمة البرنامج',
+      lines, derived: true, type: 'opening_derived' };
+  }
+  function buildGuaranteeJournals(state, g) {
+    if (!g || g.guaranteeCashPosted !== true || !g.accountId) return [];
+    const entries = [];
+    const cover = guaranteeCoverOf(g);
+    const commission = money(g.commission || 0);
+    const accountCode = accountCodeFor(state, g.accountId);
+    const mk = (date, description, pairs, suffix) => {
+      const lines = [];
+      for (const [code, debit, credit] of pairs) {
+        if (toPiasters(debit) === 0 && toPiasters(credit) === 0) continue;
+        lines.push({ code, account: chartNameOf(state, code),
+          debit: money(debit), credit: money(credit) });
+      }
+      if (lines.length) entries.push({ date, voucherNo: '',
+        description, lines, guaranteeId: g.id, derived: true,
+        type: 'guarantee_' + suffix });
+    };
+    mk(String(g.issueDate || g.date || todayStr()).slice(0, 10),
+      'إصدار خطاب ضمان — غطاء وعمولة',
+      [['1170', cover, 0], ['5030', commission, 0],
+       [accountCode, 0, money(cover + commission)]], 'issue');
+    const closeDate = String(g.releaseDate || g.confiscationDate ||
+      g.statusDate || g.expiryDate || '').slice(0, 10);
+    if (closeDate && cover > 0 && (guaranteeIsReleased(g) || guaranteeIsCancelled(g)))
+      mk(closeDate, 'إفراج عن غطاء خطاب ضمان',
+        [[accountCode, cover, 0], ['1170', 0, cover]], 'release');
+    else if (closeDate && cover > 0 && guaranteeIsConfiscated(g))
+      mk(closeDate, 'مصادرة غطاء خطاب ضمان',
+        [[g.projectId ? '5010' : '5020', cover, 0], ['1170', 0, cover]],
+        'confiscated');
+    return entries;
+  }
+  function buildOpenCheckJournal(state, check) {
+    if (!check || !isOpenCheck(state, check) || !(Number(check.amount) > 0))
+      return null;
+    const amount = money(check.amount);
+    const partyCode = check.partyId ? partyCodeFor(state, check.partyId) : null;
+    let lines;
+    if (check.direction === 'in') {
+      lines = [
+        { code: '1040', account: chartNameOf(state, '1040'), debit: amount, credit: 0 },
+        { code: partyCode || '4040', account: chartNameOf(state, partyCode || '4040'),
+          debit: 0, credit: amount }
+      ];
+    } else {
+      const debitCode = partyCode || (check.projectId ? '5010' : '5020');
+      lines = [
+        { code: debitCode, account: chartNameOf(state, debitCode), debit: amount, credit: 0 },
+        { code: '2030', account: chartNameOf(state, '2030'), debit: 0, credit: amount }
+      ];
+    }
+    return { date: String(check.issueDate || check.dueDate || todayStr()).slice(0, 10),
+      voucherNo: check.checkNo || '',
+      description: (check.direction === 'in'
+        ? 'شيك وارد تحت التحصيل ' : 'شيك صادر مستحق ') + (check.checkNo || ''),
+      lines, checkId: check.id, derived: true, type: 'open_check' };
+  }
+
   /* كل قيود وضع المحاسب: قيود السندات المحفوظة + قيود المستخلصات */
   function accountantJournal(state) {
     /* قيود السندات تُشتق من السندات الحالية نفسها حتى تعكس أي
@@ -4356,8 +5357,11 @@
      * برقم مختلف عن كشف الجهة والمشروع. القيود العكسية واليتيمة
      * المحفوظة تفضل كما هي حتى لا يضيع أثر الإلغاء. */
     const txIds = new Set(((state && state.transactions) || []).map(t => t.id));
+    const reversalTxIds = new Set(((state && state.journal) || [])
+      .filter(e => e.type === 'reversal' && e.txId).map(e => e.txId));
     const entries = [];
     for (const tx of (state && state.transactions) || []) {
+      if (tx.cancelled && !reversalTxIds.has(tx.id)) continue;
       const e = buildJournal(state, tx);
       if (e && e.lines && e.lines.length)
         entries.push(Object.assign({}, e, { txId: tx.id, derived: true }));
@@ -4367,6 +5371,8 @@
           (!e.txId && !txIds.size)) entries.push(e);
     }
     entries.push(...openingJournalEntries(state), ...manualJournalEntries(state));
+    const derivedOpening = derivedOpeningJournalEntry(state);
+    if (derivedOpening) entries.push(derivedOpening);
     for (const b of state.billings || []) {
       const e = buildBillingJournal(state, b);
       if (e) entries.push(e);
@@ -4380,6 +5386,7 @@
      * الترحيل لتحل محلها سندات الصرف بلا ازدواج. */
     for (const row of state.labor || []) {
       if (activePostingTx(state, 'labor', row.id)) continue;
+      if (row.date && String(row.date).slice(0, 10) > todayStr()) continue;
       const gross = laborGross(row);
       if (!(gross > 0)) continue;
       entries.push({ date: row.date || todayStr(), voucherNo: '',
@@ -4391,20 +5398,24 @@
     }
     for (const rec of state.recurring || []) {
       const info = recurringDueInfo(state, rec, todayStr());
-      if (!info.isDue || !(Number(rec.amount) > 0)) continue;
-      const category = String(rec.category || '').trim();
-      const debitCode = (!rec.projectId || category === 'إيجارات' ||
-        category === 'إيجار مقر' || category === 'مصروفات إدارية' ||
-        category === 'ضرائب ورسوم') ? '5020' : '5010';
+      if (!info.isDue || !(info.amountDue > 0)) continue;
+      const debitCode = rec.projectId ? '5010' : '5020';
       entries.push({ date: info.dueDate, voucherNo: '',
-        description: 'استحقاق مصروف دوري: ' + (rec.name || ''),
+        description: 'استحقاق مصروف دوري: ' + (rec.name || '') +
+          (info.periods.length > 1 ? ' — ' + info.periods.length + ' شهور مستحقة' : ''),
         lines: [
           { code: debitCode, account: chartNameOf(state, debitCode),
-            debit: money(rec.amount), credit: 0 },
+            debit: info.amountDue, credit: 0 },
           { code: '2070', account: chartNameOf(state, '2070'),
-            debit: 0, credit: money(rec.amount) }
+            debit: 0, credit: info.amountDue }
         ], recurringId: rec.id, derived: true, type: 'recurring_accrual' });
     }
+    for (const check of state.checks || []) {
+      const e = buildOpenCheckJournal(state, check);
+      if (e) entries.push(e);
+    }
+    for (const g of state.guarantees || [])
+      for (const e of buildGuaranteeJournals(state, g)) entries.push(e);
     /* قيود حركات المخزن (v14، وضع المحاسب فقط): صرف مدين تكلفة
      * مشروع دائن مخزون، مرتجع العكس، وارد بلا مورد (افتتاحي)
      * مدين مخزون دائن تمويل مالك. وارد بمورد قيده في فاتورة
@@ -4555,7 +5566,8 @@
   }
 
   /* ---------- 6) القيود الافتتاحية (وضع المحاسب) ---------- */
-  function validateJournalEntry(state, entry, label) {
+  function validateJournalEntry(state, entry, label, opts) {
+    opts = opts || {};
     const what = label || 'القيد';
     if (!entry || typeof entry !== 'object') return 'بيانات ' + what + ' مش صحيحة';
     if (!isDateStr(String(entry.date || '').slice(0, 10)))
@@ -4567,7 +5579,7 @@
     for (const l of lines) {
       const acc = chart.find(x => x.code === String((l && l.code) || ''));
       if (!acc) return 'في سطر في ' + what + ' بحساب مش موجود في دليل الحسابات';
-      if (acc.active === false)
+      if (acc.active === false && !opts.allowDisabled)
         return 'الحساب «' + acc.name + '» معطّل في الدليل — فعّله الأول أو اختار حساب تاني';
       const debit = Number(l.debit || 0), credit = Number(l.credit || 0);
       if (!Number.isFinite(debit) || !Number.isFinite(credit) || debit < 0 || credit < 0)
@@ -4580,15 +5592,15 @@
       return what + ' مش متوازن: إجمالي المدين لازم يساوي إجمالي الدائن بالظبط';
     return null;
   }
-  function validateOpeningEntry(entry, state) {
-    return validateJournalEntry(state, entry, 'القيد الافتتاحي');
+  function validateOpeningEntry(entry, state, opts) {
+    return validateJournalEntry(state, entry, 'القيد الافتتاحي', opts);
   }
-  function validateManualEntry(entry, state) {
-    return validateJournalEntry(state, entry, 'القيد اليدوي');
+  function validateManualEntry(entry, state, opts) {
+    return validateJournalEntry(state, entry, 'القيد اليدوي', opts);
   }
   function manualJournalEntries(state) {
     return ((state && state.manualEntries) || [])
-      .filter(e => !validateManualEntry(e, state))
+      .filter(e => !validateManualEntry(e, state, { allowDisabled: true }))
       .map(e => ({
         id: e.id, date: e.date, voucherNo: e.voucherNo || 'يدوي',
         description: 'قيد يدوي' + (e.description ? ' — ' + e.description : ''),
@@ -4601,7 +5613,7 @@
   }
   function openingJournalEntries(state) {
     return ((state && state.openingEntries) || [])
-      .filter(e => !validateOpeningEntry(e, state))
+      .filter(e => !validateOpeningEntry(e, state, { allowDisabled: true }))
       .map(e => ({
         id: e.id, date: e.date, voucherNo: e.voucherNo || 'افتتاحي',
         description: 'قيد افتتاحي' + (e.description ? ' — ' + e.description : ''),
@@ -4613,12 +5625,25 @@
       }));
   }
   /* كشف حساب محاسبي لحساب من دليل الحسابات (وضع المحاسب) */
-  function accountLedger(state, code) {
+  function accountLedger(state, code, opts) {
+    opts = opts || {};
+    const from = isDateStr(String(opts.from || '').slice(0, 10)) ? String(opts.from).slice(0, 10) : '';
+    const to = isDateStr(String(opts.to || '').slice(0, 10)) ? String(opts.to).slice(0, 10) : '';
     const rows = [];
     let balance = 0;
+    let current = 0;
+    let opening = null;
     for (const e of accountantJournal(state)) {
+      const date = String(e.date || '').slice(0, 10);
       for (const l of e.lines || []) {
         if (String(l.code) !== String(code)) continue;
+        current += toPiasters(l.debit) - toPiasters(l.credit);
+        if (from && date < from) {
+          balance += toPiasters(l.debit) - toPiasters(l.credit);
+          continue;
+        }
+        if (opening === null) opening = balance;
+        if (to && date > to) continue;
         balance += toPiasters(l.debit) - toPiasters(l.credit);
         rows.push({
           date: e.date, voucherNo: e.voucherNo || '',
@@ -4628,8 +5653,11 @@
         });
       }
     }
+    if (opening === null) opening = balance;
     return { code: String(code), account: chartNameOf(state, String(code)),
-      rows, balance: fromPiasters(balance) };
+      rows, opening: fromPiasters(opening), openingBalance: fromPiasters(opening),
+      closing: fromPiasters(balance), closingBalance: fromPiasters(balance),
+      balance: fromPiasters(balance), currentBalance: fromPiasters(current), from, to };
   }
 
   /* ---------- 5) النسخ الاحتياطي المجدول والمشفر ---------- */
@@ -4720,7 +5748,7 @@
   const MATERIAL_UNITS = ['طن', 'كجم', 'م3', 'م2', 'م.ط', 'عدد', 'شيكارة', 'لتر', 'لفة', 'مقطوعية'];
   const PR_STATUS = { draft: 'مسودة', approved: 'معتمد', rejected: 'مرفوض' };
   const QUOTE_STATUS = { received: 'وصل', selected: 'المعتمد', rejected: 'مرفوض' };
-  const STOCK_KIND = { in: 'وارد مخزن', issue: 'صرف على مشروع', return: 'مرتجع من مشروع' };
+  const STOCK_KIND = { in: 'وارد مخزن', issue: 'صرف على مشروع', return: 'مرتجع من مشروع', transfer: 'تحويل بين مخازن', supplier_return: 'مرتجع مواد للمورد' };
 
   function nextDocNo(state, table, prefix) {
     const max = (state[table] || []).reduce((m, x) => {
@@ -4758,15 +5786,24 @@
     let qty = 0, value = 0, inQty = 0, inValue = 0, lastPrice = 0, lastDate = '';
     for (const mv of state.stockMoves || []) {
       if (mv.materialId !== materialId) continue;
-      if (locationId && (mv.locationId || 'main') !== locationId) continue;
       const q = qtyRound(mv.qty), amt = toPiasters(mv.amount);
+      const fromLoc = mv.locationId || 'main';
+      const toLoc = mv.toLocationId || null;
+      if (mv.kind === 'transfer') {
+        if (!locationId) continue;
+        if (fromLoc === locationId) { qty -= q; value -= amt; }
+        if (toLoc === locationId) { qty += q; value += amt; }
+        continue;
+      }
+      if (locationId && fromLoc !== locationId) continue;
       if (mv.kind === 'in') {
         qty += q; value += amt; inQty += q; inValue += amt;
         if (String(mv.date || '') >= lastDate && Number(mv.unitPrice) > 0) {
           lastDate = String(mv.date || ''); lastPrice = money(mv.unitPrice);
         }
-      } else if (mv.kind === 'issue') { qty -= q; value -= amt; }
-      else if (mv.kind === 'return') { qty += q; value += amt; }
+      } else if (mv.kind === 'issue' || mv.kind === 'supplier_return') {
+        qty -= q; value -= amt;
+      } else if (mv.kind === 'return') { qty += q; value += amt; }
     }
     qty = qtyRound(qty);
     const avg = qty > 0 ? money(fromPiasters(value) / qty)
@@ -4778,17 +5815,21 @@
     const rows = [];
     const seen = new Set();
     for (const mv of state.stockMoves || []) {
-      const key = mv.materialId + '|' + (mv.locationId || 'main');
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const mat = byId(state.materials, mv.materialId);
-      const bal = stockBalance(state, mv.materialId, mv.locationId || 'main');
-      rows.push({
-        materialId: mv.materialId, material: mat,
-        locationId: mv.locationId || 'main',
-        locationLabel: locationLabel(state, mv.locationId),
-        qty: bal.qty, value: bal.value, avgCost: bal.avgCost
-      });
+      const locations = [mv.locationId || 'main'];
+      if (mv.kind === 'transfer' && mv.toLocationId) locations.push(mv.toLocationId);
+      for (const loc of locations) {
+        const key = mv.materialId + '|' + loc;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const mat = byId(state.materials, mv.materialId);
+        const bal = stockBalance(state, mv.materialId, loc);
+        rows.push({
+          materialId: mv.materialId, material: mat,
+          locationId: loc,
+          locationLabel: locationLabel(state, loc),
+          qty: bal.qty, value: bal.value, avgCost: bal.avgCost
+        });
+      }
     }
     return rows.sort((a, b) =>
       String((a.material && a.material.name) || '').localeCompare(String((b.material && b.material.name) || ''), 'ar') ||
@@ -4827,7 +5868,7 @@
    *   تكلفة الصنف. يرجع {move, billing|null} أو {error}. */
   function prepareStockMove(state, raw) {
     const mv = Object.assign({}, raw || {});
-    if (!['in', 'issue', 'return'].includes(mv.kind)) return { error: 'نوع حركة المخزن مش معروف' };
+    if (!['in', 'issue', 'return', 'transfer', 'supplier_return'].includes(mv.kind)) return { error: 'نوع حركة المخزن مش معروف' };
     const mat = byId(state.materials, mv.materialId);
     if (!mat) return { error: 'اختار الصنف الأول' };
     if (isArchived(mat)) return { error: 'الصنف «' + mat.name + '» مؤرشف — استعده من الأرشيف الأول لو لسه بيتحرك' };
@@ -4840,6 +5881,12 @@
     mv.locationId = mv.locationId || 'main';
     if (mv.locationId !== 'main' && !byId(state.projects, mv.locationId))
       return { error: 'مخزن الموقع المختار مش موجود' };
+    const latestSameMaterial = (state.stockMoves || [])
+      .filter(x => x.materialId === mv.materialId && x.id !== mv.id)
+      .map(x => String(x.date || '').slice(0, 10)).sort().pop();
+    if (latestSameMaterial && mv.date < latestSameMaterial)
+      return { error: 'في حركات مخزن أحدث لنفس الصنف بتاريخ ' + latestSameMaterial +
+        ' مبنية على رصيده ومتوسط تكلفته — ما ينفعش تسجل حركة بتاريخ أقدم منها عشان المتوسط والرصيد ما يتلخبطوش. سجلها بتاريخ النهاردة أو احذف الأحدث الأول بالترتيب' };
     let billing = null;
     if (mv.kind === 'in') {
       mv.unitPrice = money(mv.unitPrice);
@@ -4851,12 +5898,30 @@
         if (!sup) return { error: 'المورد المختار مش موجود' };
         if (mv.amount <= 0)
           return { error: 'الوارد بمورد لازم يكون له سعر عشان يتسجل مستحق المورد صح — اكتب سعر الوحدة، أو شيل المورد لو ده رصيد افتتاحي' };
+        const vat = money(mv.vat || 0);
+        const taxWithheld = money(mv.taxWithheld || 0);
+        const penalty = money(mv.penalty || 0);
+        const materialsDeduction = money(mv.materialsDeduction || 0);
+        const retentionPctProvided = mv.retentionPct !== undefined &&
+          mv.retentionPct !== null && String(mv.retentionPct).trim() !== '';
+        const retention = retentionPctProvided
+          ? (Number(mv.retentionPct) > 0
+            ? retentionAmountOf(mv.amount, Number(mv.retentionPct), 0) : 0)
+          : money(mv.retention || 0);
+        if ([vat, taxWithheld, penalty, materialsDeduction, retention]
+            .some(v => !(v >= 0)))
+          return { error: 'ضريبة أو احتجاز أو خصم وارد المخزن برقم مش صحيح' };
+        const net = money(mv.amount - retention - taxWithheld -
+          penalty - materialsDeduction + vat);
+        if (net < 0)
+          return { error: 'صافي مستحق مورد وارد المخزن طالع بالسالب — راجع الضريبة والاحتجاز والخصومات' };
         billing = {
           id: mv.billingId || null, kind: 'supplier_invoice',
           partyId: mv.supplierId, projectId: null, date: mv.date,
-          dueDate: mv.dueDate || null, gross: mv.amount, net: mv.amount,
-          retention: 0, retentionPct: 0, taxWithheld: 0, vat: 0,
-          penalty: 0, materialsDeduction: 0, certLines: [],
+          dueDate: mv.dueDate || null, gross: mv.amount, net,
+          retention, retentionPct: retentionPctProvided ? Number(mv.retentionPct) : 0,
+          taxWithheld, vat, taxType: mv.taxType || null,
+          penalty, materialsDeduction, certLines: [],
           source: 'goods_receipt', goodsReceiptId: mv.receiptId || null,
           number: mv.number || '',
           description: 'وارد مخزن: ' + mat.name + ' — ' + mv.qty + ' ' + mat.unit +
@@ -4865,6 +5930,46 @@
       } else {
         mv.supplierId = null; mv.billingId = null;
       }
+    } else if (mv.kind === 'transfer') {
+      mv.toLocationId = mv.toLocationId || null;
+      if (!mv.toLocationId)
+        return { error: 'اختار المخزن اللي المواد هتتحول له' };
+      if (mv.toLocationId === mv.locationId)
+        return { error: 'مخزن المصدر والوجهة لازم يكونوا مختلفين' };
+      if (mv.toLocationId !== 'main' && !byId(state.projects, mv.toLocationId))
+        return { error: 'مخزن الوجهة المختار مش موجود' };
+      const bal = stockBalance(state, mv.materialId, mv.locationId);
+      if (mv.qty > bal.qty + 0.0005)
+        return { error: 'مش هينفع تحوّل ' + mv.qty + ' ' + mat.unit + ' من «' + mat.name +
+          '» لأن رصيد ' + locationLabel(state, mv.locationId) + ' ' + bal.qty + ' ' + mat.unit + ' بس' };
+      mv.unitPrice = bal.avgCost;
+      mv.amount = mv.qty >= bal.qty - 0.0005 ? bal.value : money(mv.qty * bal.avgCost);
+      mv.projectId = null; mv.supplierId = null; mv.billingId = null;
+      mv.boqItemId = null; mv.boqDescription = '';
+    } else if (mv.kind === 'supplier_return') {
+      if (!mv.supplierId || !byId(state.parties, mv.supplierId))
+        return { error: 'اختار المورد اللي المواد راجعة له' };
+      if (mv.projectId && !byId(state.projects, mv.projectId))
+        return { error: 'المشروع المختار مش موجود' };
+      const bal = stockBalance(state, mv.materialId, mv.locationId);
+      if (mv.qty > bal.qty + 0.0005)
+        return { error: 'مرتجع المورد ' + mv.qty + ' ' + mat.unit + ' أكبر من رصيد ' +
+          locationLabel(state, mv.locationId) + ' (' + bal.qty + ' ' + mat.unit + ')' };
+      mv.unitPrice = bal.avgCost;
+      mv.amount = mv.qty >= bal.qty - 0.0005 ? bal.value : money(mv.qty * bal.avgCost);
+      if (mv.billingId) {
+        const linked = byId(state.billings, mv.billingId);
+        if (!linked) return { error: 'فاتورة / استلام المورد المرتبط بالمرتجع مش موجود' };
+        if (linked.partyId !== mv.supplierId)
+          return { error: 'مرتجع المواد مربوط بفاتورة مورد تاني — اختار فاتورة نفس المورد' };
+        if (linked.kind === 'client_cert' || linked.status === 'rejected')
+          return { error: 'مرتجع المواد يتربط بفاتورة مورد / استلام مواد بس' };
+        if (toPiasters(mv.amount) > toPiasters(billingRemaining(state, linked)))
+          return { error: 'قيمة مرتجع المواد (' + fmt(mv.amount) +
+            ' جنيه) أكبر من متبقي فاتورة المورد (' +
+            fmt(billingRemaining(state, linked)) + ' جنيه) — راجع الكمية أو الفاتورة' };
+      }
+      mv.boqItemId = null; mv.boqDescription = '';
     } else {
       if (!mv.projectId || !byId(state.projects, mv.projectId))
         return { error: mv.kind === 'issue' ? 'اختار المشروع اللي المواد هتتصرف عليه' : 'اختار المشروع اللي المواد راجعة منه' };
@@ -4888,9 +5993,32 @@
         if (mv.qty > net + 0.0005)
           return { error: 'المرتجع ' + mv.qty + ' ' + mat.unit + ' أكبر من صافي اللي اتصرف من «' +
             mat.name + '» على المشروع ده (' + net + ' ' + mat.unit + ') — راجع الكمية' };
-        const overall = stockBalance(state, mv.materialId);
-        mv.unitPrice = overall.avgCost;
-        mv.amount = money(mv.qty * overall.avgCost);
+        let netQtyLoc = 0, netCostLoc = 0, netCostAll = 0;
+        for (const x of state.stockMoves || []) {
+          if (x.projectId !== mv.projectId || x.materialId !== mv.materialId) continue;
+          if (x.kind === 'issue') {
+            netCostAll += toPiasters(x.amount);
+            if ((x.locationId || 'main') === mv.locationId) {
+              netQtyLoc += qtyRound(x.qty); netCostLoc += toPiasters(x.amount);
+            }
+          } else if (x.kind === 'return') {
+            netCostAll -= toPiasters(x.amount);
+            if ((x.locationId || 'main') === mv.locationId) {
+              netQtyLoc -= qtyRound(x.qty); netCostLoc -= toPiasters(x.amount);
+            }
+          }
+        }
+        netQtyLoc = qtyRound(netQtyLoc);
+        if (mv.qty >= net - 0.0005) {
+          mv.amount = fromPiasters(Math.max(0, netCostAll));
+        } else if (netQtyLoc >= mv.qty - 0.0005 && netQtyLoc > 0) {
+          mv.amount = mv.qty >= netQtyLoc - 0.0005
+            ? fromPiasters(Math.max(0, netCostLoc))
+            : money(fromPiasters(Math.max(0, netCostLoc)) / netQtyLoc * mv.qty);
+        } else {
+          mv.amount = money(fromPiasters(Math.max(0, netCostAll)) / net * mv.qty);
+        }
+        mv.unitPrice = mv.qty > 0 ? money(mv.amount / mv.qty) : 0;
       }
     }
     mv.note = String(mv.note || '').trim();
@@ -4915,6 +6043,11 @@
     } else if (mv.kind === 'return') {
       add('1160', mv.amount, 0); add('5010', 0, mv.amount);
       description = 'مرتجع مواد من مشروع' + (pr ? ' «' + pr.name + '»' : '');
+    } else if (mv.kind === 'supplier_return') {
+      add('2010', mv.amount, 0); add('1160', 0, mv.amount);
+      description = 'مرتجع مواد للمورد';
+    } else if (mv.kind === 'transfer') {
+      return null;
     } else if (mv.kind === 'in' && !mv.supplierId) {
       add('1160', mv.amount, 0); add('3010', 0, mv.amount);
       description = 'وارد مخزن بلا مورد (رصيد افتتاحي / تحويل)';
@@ -4924,6 +6057,57 @@
       description: description + (mat ? ' — ' + mat.name + ' ' + mv.qty + ' ' + mat.unit : ''),
       lines, stockMoveId: mv.id, derived: true
     };
+  }
+
+  function stockMoveChangeError(state, existing, candidate) {
+    if (!existing) return null;
+    const moves = (state.stockMoves || []).map((mv, index) =>
+      Object.assign({}, mv, { _seq: Number(mv.seq) || index + 1 }));
+    const existingSeq = Number(existing.seq) ||
+      ((state.stockMoves || []).findIndex(x => x.id === existing.id) + 1);
+    const later = moves.some(x => x.id !== existing.id &&
+      x.materialId === existing.materialId &&
+      (String(x.date || '') > String(existing.date || '') ||
+       (String(x.date || '') === String(existing.date || '') && x._seq > existingSeq)));
+    if (later)
+      return 'في حركات مخزن أحدث لنفس الصنف مبنية على رصيده ومتوسط تكلفته — عدّل أو احذف الأحدث الأول بالترتيب عشان الرصيد ما يبقاش بالسالب أو المتوسط يتلخبط';
+    const simulated = moves.filter(x => x.id !== existing.id);
+    if (candidate) simulated.push(Object.assign({}, candidate, { _seq: existingSeq }));
+    simulated.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) ||
+      a._seq - b._seq);
+    const balances = new Map();
+    const projectNet = new Map();
+    for (const mv of simulated) {
+      const q = qtyRound(mv.qty), amt = toPiasters(mv.amount);
+      const apply = (loc, dq, dv) => {
+        const key = mv.materialId + '|' + (loc || 'main');
+        const cur = balances.get(key) || { qty: 0, value: 0 };
+        cur.qty = qtyRound(cur.qty + dq); cur.value += dv;
+        balances.set(key, cur);
+        return cur;
+      };
+      let cur = null;
+      if (mv.kind === 'in' || mv.kind === 'return')
+        cur = apply(mv.locationId, q, amt);
+      else if (mv.kind === 'issue' || mv.kind === 'supplier_return')
+        cur = apply(mv.locationId, -q, -amt);
+      else if (mv.kind === 'transfer') {
+        cur = apply(mv.locationId, -q, -amt);
+        apply(mv.toLocationId, q, amt);
+      }
+      if (cur && (cur.qty < -0.0005 || cur.value < 0))
+        return 'التعديل ده هيخلي رصيد المخزن بالسالب في تاريخ ' + (mv.date || '') +
+          ' — راجع ترتيب الحركات والكميات';
+      if (mv.projectId && (mv.kind === 'issue' || mv.kind === 'return')) {
+        const key = mv.projectId + '|' + mv.materialId;
+        const net = qtyRound((projectNet.get(key) || 0) +
+          (mv.kind === 'issue' ? q : -q));
+        projectNet.set(key, net);
+        if (net < -0.0005)
+          return 'التعديل ده هيخلي مرتجع المشروع أكبر من اللي اتصرف عليه — راجع الحركات بالترتيب';
+      }
+    }
+    return null;
   }
 
   /* ---------- طلب شراء وعروض أسعار وأمر توريد واستلام ---------- */
@@ -5000,12 +6184,45 @@
     const cleaned = cleanDocLines(state, item.lines, { priced: true });
     if (cleaned.error) return cleaned;
     item.lines = cleaned.lines;
+    item.partialQuote = item.partialQuote === true || item.allowPartial === true;
+    if (!item.partialQuote) {
+      const keyOf = (l) => l.materialId || normSearch(l.description);
+      const quoted = new Map();
+      for (const l of item.lines)
+        quoted.set(keyOf(l), qtyRound((quoted.get(keyOf(l)) || 0) + qtyRound(l.qty)));
+      for (const reqLine of req.lines || []) {
+        const have = quoted.get(keyOf(reqLine)) || 0;
+        if (have + 0.0005 < qtyRound(reqLine.qty))
+          return { error: 'عرض السعر مش مغطي طلب الشراء: بند «' +
+            (reqLine.description || '') + '» مطلوب ' + qtyRound(reqLine.qty) +
+            ' ' + (reqLine.unit || '') + ' والعرض فيه ' + have +
+            ' بس. كمّل العرض أو علّمه «عرض جزئي» لو ده قصدك فعلًا' };
+      }
+    }
     item.total = docLinesTotal(item.lines);
     item.deliveryDays = Math.max(0, Math.round(Number(item.deliveryDays) || 0));
     item.note = String(item.note || '').trim();
     return { item };
   }
   const quotationTotal = (q) => money(q && q.total != null ? q.total : docLinesTotal(q && q.lines));
+  function purchaseRequestEditError(state, existing, item) {
+    if (!existing || !item) return null;
+    const hasQuotes = (state.quotations || []).some(q => q.requestId === existing.id);
+    const hasOrders = (state.purchaseOrders || []).some(o => o.requestId === existing.id);
+    if (!hasQuotes && !hasOrders) return null;
+    const normLines = (lines) => JSON.stringify((lines || []).map(l => ({
+      materialId: l.materialId || null,
+      description: String(l.description || '').trim(),
+      unit: String(l.unit || '').trim(), qty: qtyRound(l.qty)
+    })));
+    if (normLines(existing.lines) !== normLines(item.lines) ||
+        (existing.projectId || null) !== (item.projectId || null) ||
+        String(existing.date || '') !== String(item.date || '') ||
+        (existing.status === 'approved' && item.status !== 'approved'))
+      return 'طلب الشراء ده عليه عروض أسعار' + (hasOrders ? ' وأمر توريد' : '') +
+        ' أصلًا — ما ينفعش تعدّل بنوده أو ترجّعه مسودة، اعمل طلب جديد بالتعديل عشان العروض ما تبقاش على طلب مختلف';
+    return null;
+  }
 
   /* مقارنة عروض طلب شراء: الأرخص أولًا، وفرق كل عرض عن الأرخص */
   function compareQuotations(state, requestId) {
@@ -5073,11 +6290,15 @@
           : money((Number(l.qty) || 0) * (Number(l.unitPrice) || 0)));
       }
     }
+    const leftByKey = Object.assign({}, receivedByKey);
     const lines = (order.lines || []).map(l => {
       const key = l.materialId || normSearch(l.description);
-      const receivedQty = Math.min(qtyRound(receivedByKey[key] || 0), qtyRound(l.qty));
+      const receivedQty = Math.min(qtyRound(leftByKey[key] || 0), qtyRound(l.qty));
+      leftByKey[key] = qtyRound((leftByKey[key] || 0) - receivedQty);
+      const remainingQty = qtyRound(qtyRound(l.qty) - receivedQty);
       return Object.assign({}, l, {
-        receivedQty, remainingQty: qtyRound(qtyRound(l.qty) - receivedQty)
+        receivedQty, remainingQty,
+        remainingValue: money(remainingQty * Number(l.unitPrice || 0))
       });
     });
     const orderedValue = docLinesTotal(order.lines);
@@ -5090,7 +6311,8 @@
         : allReceived ? 'استلم كله' : anyReceived ? 'استلم جزء' : 'لسه ما استلمش',
       lines, orderedValue,
       receivedValue: fromPiasters(receivedValue),
-      remainingValue: money(Math.max(0, orderedValue - fromPiasters(receivedValue)))
+      remainingValue: fromPiasters(lines.reduce((sum, l) =>
+        sum + toPiasters(l.remainingValue), 0))
     };
   }
 
@@ -5120,14 +6342,30 @@
         return { error: 'بند «' + l.description + '» مش مربوط بصنف مخزن — اربطه بصنف عشان يدخل رصيد المخزن' };
       wantByKey[l.materialId] = qtyRound((wantByKey[l.materialId] || 0) + l.qty);
     }
+    const remainingByMaterial = {};
+    const orderedByMaterial = {};
+    const receivedByMaterial = {};
+    const lineByMaterial = {};
     for (const ol of status.lines) {
-      const key = ol.materialId || normSearch(ol.description);
-      const want = wantByKey[ol.materialId] || 0;
-      if (want > ol.remainingQty + 0.0005)
+      if (!ol.materialId) continue;
+      remainingByMaterial[ol.materialId] = qtyRound(
+        (remainingByMaterial[ol.materialId] || 0) + ol.remainingQty);
+      orderedByMaterial[ol.materialId] = qtyRound(
+        (orderedByMaterial[ol.materialId] || 0) + qtyRound(ol.qty));
+      receivedByMaterial[ol.materialId] = qtyRound(
+        (receivedByMaterial[ol.materialId] || 0) + ol.receivedQty);
+      lineByMaterial[ol.materialId] = ol;
+    }
+    for (const materialId of Object.keys(wantByKey)) {
+      if (!(materialId in remainingByMaterial)) continue;
+      const want = wantByKey[materialId];
+      const ol = lineByMaterial[materialId];
+      if (want > remainingByMaterial[materialId] + 0.0005)
         return { error: 'استلام «' + ol.description + '» ' + want + ' ' + (ol.unit || '') +
-          ' أكبر من الباقي في أمر التوريد (' + ol.remainingQty + ' ' + (ol.unit || '') +
-          ' من أصل ' + ol.qty + ' واستلم ' + ol.receivedQty + ') — راجع الكمية' };
-      delete wantByKey[ol.materialId];
+          ' أكبر من الباقي في أمر التوريد (' + remainingByMaterial[materialId] + ' ' +
+          (ol.unit || '') + ' من أصل ' + orderedByMaterial[materialId] +
+          ' واستلم ' + receivedByMaterial[materialId] + ') — راجع الكمية' };
+      delete wantByKey[materialId];
     }
     const extra = Object.keys(wantByKey).filter(k => wantByKey[k] > 0);
     if (extra.length) {
@@ -5137,10 +6375,29 @@
     const total = docLinesTotal(cleaned.lines);
     if (!(total > 0)) return { error: 'قيمة الاستلام صفر — اكتب أسعار البنود عشان مستحق المورد يتسجل صح' };
     const sup = byId(state.parties, order.supplierId);
+    const vat = money(data.vat || 0);
+    const taxWithheld = money(data.taxWithheld || 0);
+    const penalty = money(data.penalty || 0);
+    const materialsDeduction = money(data.materialsDeduction || 0);
+    const retentionPctProvided = data.retentionPct !== undefined &&
+      data.retentionPct !== null && String(data.retentionPct).trim() !== '';
+    const retention = retentionPctProvided
+      ? (Number(data.retentionPct) > 0
+        ? retentionAmountOf(total, Number(data.retentionPct), 0) : 0)
+      : money(data.retention || 0);
+    if ([vat, taxWithheld, penalty, materialsDeduction, retention]
+        .some(v => !(v >= 0)))
+      return { error: 'ضريبة أو احتجاز أو خصم إذن الاستلام برقم مش صحيح' };
+    const net = money(total - retention - taxWithheld - penalty -
+      materialsDeduction + vat);
+    if (net < 0)
+      return { error: 'صافي مستحق مورد إذن الاستلام طالع بالسالب — راجع الضريبة والاحتجاز والخصومات' };
     const receipt = {
       id: data.id || null, date, orderId: order.id,
       supplierId: order.supplierId, projectId: order.projectId || null,
-      locationId, lines: cleaned.lines, total,
+      locationId, lines: cleaned.lines, total, net, vat, taxWithheld,
+      taxType: data.taxType || null, penalty, materialsDeduction,
+      retention, retentionPct: retentionPctProvided ? Number(data.retentionPct) : 0,
       dueDate: data.dueDate && isDateStr(String(data.dueDate).slice(0, 10))
         ? String(data.dueDate).slice(0, 10) : null,
       billingId: data.billingId || null,
@@ -5150,9 +6407,10 @@
     const billing = {
       id: receipt.billingId, kind: 'supplier_invoice',
       partyId: order.supplierId, projectId: null, date,
-      dueDate: receipt.dueDate, gross: total, net: total,
-      retention: 0, retentionPct: 0, taxWithheld: 0, vat: 0,
-      penalty: 0, materialsDeduction: 0, certLines: [],
+      dueDate: receipt.dueDate, gross: total, net,
+      retention, retentionPct: receipt.retentionPct,
+      taxWithheld, vat, taxType: receipt.taxType,
+      penalty, materialsDeduction, certLines: [],
       source: 'goods_receipt', goodsReceiptId: receipt.id,
       number: data.number || '',
       description: 'استلام مواد — أمر توريد ' + (order.number || '') +
@@ -5222,7 +6480,7 @@
      * ما تتحسبش مرتين (الشيك غالبًا سداد للمستخلص). */
     const clientRemainingByParty = {};
     for (const b of state.billings || []) {
-      if (b.kind !== 'client_cert' || b.status === 'rejected' || b.archived) continue;
+      if (b.kind !== 'client_cert' || b.status === 'rejected') continue;
       const rem = billingRemaining(state, b);
       if (!(rem > 0)) continue;
       addIn(rem, b.dueDate || null);
@@ -5234,7 +6492,7 @@
      * منطق عدم الازدواج مع فواتير نفس الجهة. */
     const owedByParty = {};
     for (const b of state.billings || []) {
-      if (b.kind === 'client_cert' || b.status === 'rejected' || b.archived) continue;
+      if (b.kind === 'client_cert' || b.status === 'rejected') continue;
       const rem = billingRemaining(state, b);
       if (!(rem > 0)) continue;
       addOut(rem, b.dueDate || null);
@@ -5245,7 +6503,7 @@
      * ثم باقي مستحقات نفس الجهة، والزائد فقط تدفق إضافي. */
     const billingPool = {};
     for (const b of state.billings || []) {
-      if (b.status === 'rejected' || b.archived) continue;
+      if (b.status === 'rejected') continue;
       billingPool[b.id] = toPiasters(billingRemaining(state, b));
     }
     for (const c of openChecks) {
@@ -5278,6 +6536,22 @@
     const ret = retentionSummary(state, {});
     if (ret.client.remaining > 0) addIn(ret.client.remaining, null);
     if (ret.contractor.remaining > 0) addOut(ret.contractor.remaining, null);
+    for (const row of state.labor || []) {
+      if (activePostingTx(state, 'labor', row.id)) continue;
+      const net = laborNet(row, state);
+      if (net > 0) addOut(net, row.date || null);
+    }
+    for (const rec of state.recurring || []) {
+      const info = recurringDueInfo(state, rec, today);
+      if (info.isDue && info.amountDue > 0) addOut(info.amountDue, info.dueDate);
+    }
+    const tax = taxPayablePiasters(state);
+    if (tax > 0) addOut(fromPiasters(tax), null);
+    for (const g of state.guarantees || []) {
+      if (!guaranteeIsActive(g) || g.guaranteeCashPosted === true) continue;
+      const amount = money(guaranteeCoverOf(g) + money(g.commission || 0));
+      if (amount > 0) addOut(amount, g.issueDate || null);
+    }
 
     const liquidity = totalLiquidity(state);
     let cumulative = toPiasters(liquidity);
@@ -5380,7 +6654,7 @@
      * يظهر الشيك كاملًا بتاريخه. */
     const billingAlertPool = {};
     for (const b of state.billings || []) {
-      if (b.status === 'rejected' || b.archived) continue;
+      if (b.status === 'rejected') continue;
       if (!b.dueDate || String(b.dueDate).slice(0, 10) > until) continue;
       billingAlertPool[b.id] = toPiasters(billingRemaining(state, b));
     }
@@ -5401,7 +6675,7 @@
         billingId:c.billingId || null });
     }
     for (const b of state.billings || []) {
-      if (b.status === 'rejected' || b.archived) continue;
+      if (b.status === 'rejected') continue;
       const rem = billingRemaining(state, b);
       if (!(rem > 0.005)) continue;
       push({ type:'billing', id:b.id, view:'billings',
@@ -5420,7 +6694,7 @@
         direction:'in' });
     }
     for (const g of state.guarantees || []) {
-      if (g.status && /منتهي|ملغي|مسترد|مفرج|مصادر/.test(String(g.status))) continue;
+      if (!guaranteeIsActive(g)) continue;
       push({ type:'guarantee', id:g.id, view:'guarantees',
         label:'انتهاء خطاب ضمان' + (g.kind ? ' ' + g.kind : '') +
           (g.bankName ? ' — ' + g.bankName : ''),
@@ -5428,9 +6702,9 @@
         projectId:g.projectId, direction:'none' });
     }
     for (const r of state.labor || []) {
-      if (!(laborNet(r) > 0.005) || isPosted(state, 'labor', r.id)) continue;
+      if (!(laborNet(r, state) > 0.005) || isPosted(state, 'labor', r.id)) continue;
       push({ type:'labor', id:r.id, view:'labor', label:'يومية عمال مستحقة',
-        amount:laborNet(r), dueDate:r.date, partyId:r.workerId,
+        amount:laborNet(r, state), dueDate:r.date, partyId:r.workerId,
         projectId:r.projectId, direction:'out' });
     }
     for (const rec of state.recurring || []) {
@@ -5438,8 +6712,11 @@
       if (rec.active === false || info.posted) continue;
       if (!info.isDue && !(info.dueDate && info.dueDate <= until)) continue;
       push({ type:'recurring', id:rec.id, view:'recurring',
-        label:'مصروف متكرر: ' + (rec.name || ''), amount:rec.amount,
-        dueDate:info.dueDate, projectId:rec.projectId, direction:'out' });
+        label:'مصروف متكرر: ' + (rec.name || '') +
+          (info.periods.length > 1 ? ' (' + info.periods.length + ' شهور)' : ''),
+        amount:info.isDue ? info.amountDue : rec.amount,
+        dueDate:info.dueDate, projectId:rec.projectId, direction:'out',
+        periods:info.periods });
     }
     for (const d of projectDeliveryAlerts(state, today)) {
       push({ type:'projectDelivery', id:d.projectId, view:'project',
@@ -5512,8 +6789,10 @@
       map[key].amount += toPiasters(amount);
     };
     for (const tx of activeTx(state)) {
-      if (tx.kind !== 'payment' || !tx.date || tx.date < from30 || tx.date > today) continue;
+      if (tx.kind !== 'payment' || isRetentionReleaseTx(tx) ||
+          !tx.date || tx.date < from30 || tx.date > today) continue;
       for (const al of tx.allocations || []) {
+        if (isTaxSettlementAllocation(tx, al)) continue;
         const category = al.category || tx.category || 'مصروفات أخرى';
         addExpense(expenseByCategory, category, category, al.amount);
         if (al.projectId) addExpense(expenseByProject, al.projectId,
@@ -5526,9 +6805,12 @@
       for (const st of advanceSettlementsRaw(adv)) {
         if (st.legacySettlement) continue;
         if (st.type !== 'expense' && st.type !== 'deduction') continue;
+        if (st.type === 'deduction' && st.billingId) continue;
         const date = String(st.date || adv.date || '').slice(0, 10);
         if (!date || date < from30 || date > today) continue;
-        const category = st.category || 'تسويات عهد';
+        const party = byId(state.parties, adv.partyId);
+        const category = st.category || (st.type === 'deduction' &&
+          party && party.kind === 'worker' ? 'أجور عمال' : 'تسويات عهد');
         addExpense(expenseByCategory, category, category, st.amount);
         const projectId = st.projectId || adv.projectId;
         if (projectId) addExpense(expenseByProject, projectId,
@@ -5586,30 +6868,73 @@
    * فورًا. الحذف مسموح بس لو مفيش صرف فعلي على بند المشروع ده. */
   function budgetActualByCategory(state, projectId) {
     const out = {};
+    const add = (category, piasters) => {
+      if (!(piasters > 0)) return;
+      const cat = String(category || '').trim() || 'غير مخطط';
+      out[cat] = (out[cat] || 0) + piasters;
+    };
+    for (const b of state.billings || []) {
+      if (b.projectId !== projectId || b.kind === 'client_cert' ||
+          b.status === 'rejected' || isGoodsReceiptBilling(b)) continue;
+      add(b.category || (b.kind === 'contractor_cert'
+        ? 'مقاولو باطن' : 'مواد ومشتريات'),
+        Math.max(0, toPiasters(b.gross) - toPiasters(b.penalty) -
+          toPiasters(b.materialsDeduction)));
+    }
     for (const tx of activeTx(state)) {
-      if (tx.kind !== 'payment') continue;
-      for (const al of tx.allocations || []) {
-        if (al.projectId !== projectId) continue;
-        const c = al.category || tx.category || 'أخرى';
-        out[c] = (out[c] || 0) + toPiasters(al.amount);
+      if (tx.kind !== 'payment' || isRetentionReleaseTx(tx)) continue;
+      for (const a of tx.allocations || []) {
+        if (a.projectId !== projectId || isTaxSettlementAllocation(tx, a) ||
+            !allocationIsDirect(state, tx, a)) continue;
+        const party = a.partyId ? byId(state.parties, a.partyId) : null;
+        if (party && party.kind === 'supplier' &&
+            /مواد|مشتريات/.test(String(a.category || tx.category || '')) &&
+            (state.billings || []).some(b => isGoodsReceiptBilling(b) &&
+              b.partyId === a.partyId && b.status !== 'rejected' &&
+              billingRemaining(state, b) > 0.005)) continue;
+        add(a.budgetItem || a.category || tx.category || 'غير مخطط',
+          toPiasters(a.amount));
       }
     }
     for (const adv of state.advances || []) {
       for (const st of advanceSettlementsRaw(adv)) {
-        if ((st.type !== 'expense' && st.type !== 'deduction') ||
-            st.legacySettlement) continue;
+        if (st.legacySettlement) continue;
         if ((st.projectId || adv.projectId || null) !== projectId) continue;
-        let category = st.category || 'أخرى';
+        let category = st.budgetItem || st.category || null;
         if (st.budgetItemId) {
           const budget = byId(state.budgets, st.budgetItemId);
           if (budget) category = budget.category;
         }
-        out[category] = (out[category] || 0) + toPiasters(st.amount);
+        if (st.type === 'expense')
+          add(category || 'غير مخطط', toPiasters(st.amount));
+        else if (st.type === 'deduction' && !st.billingId) {
+          const party = byId(state.parties, adv.partyId);
+          add(category || (party && party.kind === 'worker'
+            ? 'أجور عمال' : 'غير مخطط'), toPiasters(st.amount));
+        }
       }
+    }
+    add('مواد ومشتريات', toPiasters(projectMaterialsCost(state, projectId)));
+    const accrued = accruedProjectCostPiasters(state, projectId);
+    add('أجور عمال', accrued.laborGross);
+    for (const rec of state.recurring || []) {
+      if (rec.projectId !== projectId) continue;
+      const info = recurringDueInfo(state, rec);
+      if (info.isDue)
+        add(rec.budgetItem || rec.category || 'غير مخطط',
+          toPiasters(info.amountDue));
+    }
+    for (const row of state.labor || []) {
+      if (row.projectId !== projectId || !activePostingTx(state, 'labor', row.id))
+        continue;
+      const matched = laborDeductionPiasters(state, row);
+      const field = Math.min(laborGrossPiasters(row), toPiasters(row.advances));
+      add('أجور عمال', Math.max(0, field - matched));
     }
     for (const k of Object.keys(out)) out[k] = fromPiasters(out[k]);
     return out;
   }
+
   function validateBudgetItem(state, item) {
     item = item || {};
     if (!item.projectId || !byId(state.projects, item.projectId))
@@ -5735,7 +7060,8 @@
     const acc = Object.assign({}, item || {});
     const place = ['treasury', 'bank', 'insta', 'wallet'].includes(placeHint)
       ? placeHint : '';
-    if (place === 'bank') acc.type = 'bank';
+    if (acc.type === 'check') acc.type = 'check';
+    else if (place === 'bank') acc.type = 'bank';
     else if (place === 'wallet') {
       acc.type = 'wallet';
       if (!WALLET_METHODS.includes(acc.bankName)) acc.bankName = WALLET_METHODS[0];
@@ -5910,7 +7236,21 @@
         accountNames: (tx.lines || []).map(l => accountNameOf(l.accountId)),
         responsible: tx.responsible || '', cancelled: !!tx.cancelled,
         statusLabel: tx.cancelled ? 'ملغي بقيد عكسي' : 'ساري',
-        cash: !tx.cancelled, sourceRef: tx.sourceRef || null
+        cash: !tx.cancelled, sourceRef: tx.sourceRef || null,
+        cashInAmount: tx.cancelled ? 0 : fromPiasters((tx.lines || []).reduce((sum, l) => {
+          const acc = byId(state.accounts, l.accountId);
+          if (!acc || !isEgpAccount(acc) || acc.type === 'check') return sum;
+          const isIn = tx.kind === 'receipt' || tx.kind === 'owner_in' ||
+            (tx.kind === 'transfer' && l.dir === 'in');
+          return sum + (isIn ? toPiasters(l.amount) : 0);
+        }, 0)),
+        cashOutAmount: tx.cancelled ? 0 : fromPiasters((tx.lines || []).reduce((sum, l) => {
+          const acc = byId(state.accounts, l.accountId);
+          if (!acc || !isEgpAccount(acc) || acc.type === 'check') return sum;
+          const isIn = tx.kind === 'receipt' || tx.kind === 'owner_in' ||
+            (tx.kind === 'transfer' && l.dir === 'in');
+          return sum + (!isIn ? toPiasters(l.amount) : 0);
+        }, 0) + (tx.kind === 'transfer' ? toPiasters(tx.fee) : 0))
       });
     }
     for (const a of state.advances || []) {
@@ -5922,6 +7262,10 @@
         direction: 'out', partyIds: [a.partyId], projectIds: [a.projectId],
         accountNames: [accountNameOf(a.accountId)],
         cash: advanceCashPosted(a),
+        cashInAmount: 0,
+        cashOutAmount: (() => { const acc = byId(state.accounts, a.accountId);
+          return advanceCashPosted(a) && acc && isEgpAccount(acc) &&
+            acc.type !== 'check' ? money(a.amount) : 0; })(),
         statusLabel: (isLegacyAdvance(a) ? 'قديمة / افتتاحية — ' : '') +
           (isSettledAdvance(a) ? 'اتسوّت بالكامل'
           : settled > 0 ? 'اتسوّى جزء وباقي ' + fmt(advanceOpen(a))
@@ -5946,8 +7290,13 @@
           direction: st.type === 'expense' ? 'out' : 'in',
           partyIds: [a.partyId],
           projectIds: [st.projectId || a.projectId],
-          accountNames: [accountNameOf(st.accountId)],
+          accountNames: [accountNameOf(st.accountId || a.accountId)],
           cash: st.type === 'cash_return' && !st.legacySettlement,
+          cashInAmount: (() => { const acc = byId(state.accounts,
+            st.accountId || a.accountId);
+            return st.type === 'cash_return' && !st.legacySettlement && acc &&
+              isEgpAccount(acc) && acc.type !== 'check' ? money(st.amount) : 0; })(),
+          cashOutAmount: 0,
           statusLabel: st.legacySettlement ? 'تسوية قبل v26'
             : st.type === 'cash_return' ? 'رجعت نقدًا للحساب'
             : st.type === 'deduction' ? 'اتخصمت من المستحق بلا نقدية'
@@ -5973,24 +7322,30 @@
         typeLabel: 'يومية عمال', date: r.date, number: '',
         description: (worker || ((r.workers || 0) + ' عامل')) +
           (r.notes ? ' — ' + r.notes : ''),
-        amount: laborNet(r), direction: 'out',
+        amount: laborNet(r, state), direction: 'out',
         partyIds: [r.workerId], projectIds: [r.projectId],
         statusLabel: posted ? 'اتدفعت بسند ' + (posted.voucherNo || '')
-          : laborNet(r) > 0 ? 'مستحقة — لسه ما اتدفعتش' : 'صافيها صفر'
+          : laborNet(r, state) > 0 ? 'مستحقة — لسه ما اتدفعتش' : 'صافيها صفر'
       });
     }
-    for (const g of state.guarantees || []) push({
+    for (const g of state.guarantees || []) {
+      const guaranteeEvents = guaranteeCashMovements(state)
+        .filter(ev => ev.guaranteeId === g.id);
+      push({
       type: 'guarantee', group: 'guarantee', id: g.id,
       typeLabel: 'خطاب ضمان ' + (g.kind || ''), date: g.issueDate || g.expiryDate,
       number: '', description: (g.bankName || 'بنك') +
-        (Number(g.cover) ? ' — غطاء محجوز ' + fmt(g.cover) : '') +
+        (guaranteeCoverOf(g) ? ' — غطاء محجوز ' + fmt(guaranteeCoverOf(g)) : '') +
         (Number(g.commission) ? ' — عمولة ' + fmt(g.commission) : '') +
         (g.notes ? ' — ' + g.notes : ''),
       amount: g.amount, direction: 'none', partyIds: [g.partyId],
+      cashInAmount: fromPiasters(guaranteeEvents.reduce((sum, ev) => sum + ev.inn, 0)),
+      cashOutAmount: fromPiasters(guaranteeEvents.reduce((sum, ev) => sum + ev.out, 0)),
       projectIds: [g.projectId],
       statusLabel: (g.status || 'ساري') +
         (g.expiryDate ? ' — ينتهي ' + g.expiryDate : '')
-    });
+      });
+    }
     for (const b of state.billings || []) {
       if (Number(b.retention) > 0 && b.status !== 'rejected') push({
         type: 'retentionHeld', group: 'retention', id: b.id,
@@ -6026,15 +7381,23 @@
     for (const r of state.recurring || []) {
       const posted = (state.transactions || []).filter(t => !t.cancelled &&
         t.sourceRef && t.sourceRef.type === 'recurring' && t.sourceRef.id === r.id);
+      const info = recurringDueInfo(state, r);
       push({
         type: 'recurring', group: 'recurring', id: r.id,
-        typeLabel: 'مصروف متكرر', date: '', number: '',
+        typeLabel: 'مصروف متكرر',
+        date: info.isDue ? info.dueDate : (r.startDate || ''),
+        number: '',
         description: r.name + (r.category ? ' — ' + r.category : '') +
-          ' — يستحق يوم ' + (r.dayOfMonth || 1) + ' كل شهر',
-        amount: r.amount, direction: 'out', partyIds: [],
+          ' — يستحق يوم ' + (r.dayOfMonth || r.day || 1) + ' كل شهر',
+        amount: info.isDue ? info.amountDue : r.amount,
+        direction: 'out', partyIds: [r.partyId],
         projectIds: [r.projectId],
         statusLabel: r.active === false ? 'موقوف'
-          : posted.length ? 'شغال — اترحّل ' + posted.length + ' مرة' : 'شغال'
+          : info.isDue
+            ? (info.periods.length > 1
+              ? 'مستحق ' + info.periods.length + ' شهور ولسه ما اترحلش'
+              : 'مستحق ولسه ما اترحلش')
+            : posted.length ? 'شغال — اترحّل ' + posted.length + ' مرة' : 'شغال'
       });
     }
     for (const c of state.checks || []) {
@@ -6080,11 +7443,16 @@
         number: mv.number || '',
         description: (mat.name || 'صنف') + ' — ' + qtyRound(mv.qty) +
           ' ' + (mat.unit || '') + ' في ' + locationLabel(state, mv.locationId) +
+          (mv.kind === 'transfer'
+            ? ' ← ' + locationLabel(state, mv.toLocationId) : '') +
           (mv.note ? ' — ' + mv.note : ''),
-        amount: mv.amount, direction: mv.kind === 'issue' ? 'out' : 'in',
+        amount: mv.amount,
+        direction: mv.kind === 'transfer' ? 'transfer'
+          : mv.kind === 'issue' || mv.kind === 'supplier_return' ? 'out' : 'in',
         partyIds: [mv.supplierId],
         projectIds: [mv.projectId,
-          mv.locationId && mv.locationId !== 'main' ? mv.locationId : null],
+          mv.locationId && mv.locationId !== 'main' ? mv.locationId : null,
+          mv.toLocationId && mv.toLocationId !== 'main' ? mv.toLocationId : null],
         responsible: mv.responsible || '',
         statusLabel: mv.receiptId ? 'من إذن استلام مواد'
           : mv.billingId ? 'مربوط بمستحق مورد' : 'حركة مخزن مسجلة'
@@ -6205,11 +7573,16 @@
       .sort((a, b) => String(b.date).localeCompare(String(a.date)) ||
         String(b.number).localeCompare(String(a.number)) ||
         a.typeLabel.localeCompare(b.typeLabel, 'ar'));
-    const cashRows = filtered.filter(r => r.cash);
-    const cashIn = cashRows.filter(r => r.direction === 'in')
-      .reduce((s, r) => s + toPiasters(r.amount), 0);
-    const cashOut = cashRows.filter(r => r.direction === 'out')
-      .reduce((s, r) => s + toPiasters(r.amount), 0);
+    let cashIn = 0, cashOut = 0;
+    for (const r of filtered) {
+      if (r.cashInAmount != null || r.cashOutAmount != null) {
+        cashIn += toPiasters(r.cashInAmount);
+        cashOut += toPiasters(r.cashOutAmount);
+      } else if (r.cash) {
+        if (r.direction === 'in') cashIn += toPiasters(r.amount);
+        else if (r.direction === 'out') cashOut += toPiasters(r.amount);
+      }
+    }
     const byGroup = {};
     for (const r of filtered) byGroup[r.group] = (byGroup[r.group] || 0) + 1;
     return {
@@ -6318,9 +7691,8 @@
           return 'وارد المخزن ده اتدفع منه للمورد ' + fmt(billingPaid(state, bil)) +
             ' جنيه — إلغِ سند الدفع الأول وبعدين احذف الوارد';
       }
-      const later = (state.stockMoves || []).some(x => x.id !== id &&
-        x.materialId === mv.materialId && String(x.date || '') > String(mv.date || ''));
-      if (later) return 'في حركات مخزن أحدث لنفس الصنف مبنية على رصيده ومتوسط تكلفته — احذف الأحدث الأول بالترتيب عشان الرصيد ما يتلخبطش';
+      const chronology = stockMoveChangeError(state, mv, null);
+      if (chronology) return chronology;
       return period(mv.date, 'حذف حركة مخزن');
     }
     if (type === 'purchaseRequest') {
@@ -6359,7 +7731,8 @@
         !receiptMoveIds.has(m.id) && m.kind !== 'in' &&
         String(m.date || '') >= String(g.date || '') &&
         (g.lines || []).some(l => l.materialId === m.materialId) &&
-        (m.locationId || 'main') === (g.locationId || 'main'));
+        ((m.locationId || 'main') === (g.locationId || 'main') ||
+         (m.toLocationId || null) === (g.locationId || 'main')));
       if (consumed)
         return 'مواد من الاستلام ده اتصرفت أو رجعت من المخزن بعد كده — احذف حركات الصرف الأحدث الأول عشان رصيد المخزن ما يبقاش بالسالب';
       return period(g.date, 'حذف إذن استلام');
@@ -6471,14 +7844,17 @@
   function workerSummary(state, workerId) {
     const adv = advanceSummary(state, workerId);
     const rows = (state.labor || []).filter(r => r.workerId === workerId);
-    let wages = 0, laborAdvances = 0;
+    let wages = 0, laborAdvances = 0, netWages = 0;
     for (const r of rows) {
-      wages += toPiasters(laborGross(r));
-      laborAdvances += toPiasters(r.advances || 0);
+      wages += laborGrossPiasters(r);
+      laborAdvances += Math.max(
+        Math.min(laborGrossPiasters(r), toPiasters(r.advances)),
+        laborDeductionPiasters(state, r));
+      netWages += toPiasters(laborNet(r, state));
     }
     return { days: rows.length, wages: fromPiasters(wages),
       laborAdvances: fromPiasters(laborAdvances),
-      netWages: fromPiasters(wages - laborAdvances),
+      netWages: fromPiasters(netWages),
       advancesTotal: adv.total, advancesSettled: adv.settled,
       advancesOpen: adv.open, advancesCount: adv.count,
       openCount: adv.openCount };
@@ -6955,6 +8331,17 @@
     methodsForPlace, accountsForPlace, defaultMethodForPlace,
     normalizeAccount, accountVoucherLabel, voucherList,
     MOVEMENT_GROUPS, movementList, movementDeleteError, movementSectionOf,
+    laborGrossPiasters, laborDeductionAllocations, laborDeductionPiasters,
+    openCheckCommitments, openCheckCommitmentPiasters,
+    taxPayableDetails, taxPayablePiasters,
+    openingBalanceReconciliation, derivedOpeningJournalEntry,
+    guaranteeCoverOf, guaranteeIsActive, guaranteeCashMovements,
+    buildGuaranteeJournals, buildOpenCheckJournal,
+    billingSupplierReturnPiasters, billingPoolAllocationDetails,
+    poolAmountForSource, isGoodsReceiptBilling, isRetentionReleaseTx,
+    isTaxSettlementAllocation, fxBookAdjustments, recurringPostedPeriods,
+    stockMoveChangeError, purchaseRequestEditError, boqExecutedValue,
+    planLaborAdvanceSync, closedPeriodRestoreError, overdraftWarnings,
     projectRelatedPartyIds, partiesForProject, txMatchesScope,
     scopedTxTotals, billingsInScope, workerSummary, workersForProject,
     UI_ZOOM_LEVELS, normalizeUiZoom, stepUiZoom,

@@ -2946,7 +2946,9 @@
     /* --- الحسابات المالية --- */
     {
       const columns = ['اسم الحساب', 'النوع', 'البنك / الجهة', 'رقم الحساب', 'العملة',
-        'رصيد أول المدة', 'إجمالي داخل', 'إجمالي خارج', 'الرصيد الحالي', 'الحالة'];
+        'رصيد أول المدة (بعملة الحساب)', 'إجمالي داخل (بعملة الحساب)',
+        'إجمالي خارج (بعملة الحساب)', 'الرصيد الحالي (بعملة الحساب)',
+        'الرصيد بالجنيه بسعر معلن (للمقارنة فقط)', 'الحالة'];
       const rows = accounts.slice()
         .sort((a, b) => str(a.name).localeCompare(str(b.name), 'ar'))
         .map((a) => {
@@ -2960,15 +2962,24 @@
             inn += m.in;
             out += m.out;
           }
+          if (typeof L.guaranteeCashMovements === 'function') {
+            for (const m of tryLogic(() => L.guaranteeCashMovements(s, a.id), []) || []) {
+              inn += numOr(m.in);
+              out += numOr(m.out);
+            }
+          }
           const mv = { in: money2(inn), out: money2(out) };
           const balance = money2(numOr(a.openingBalance) + mv.in - mv.out);
           const currency = typeof L.currencyCodeOf === 'function'
             ? tryLogic(() => L.currencyCodeOf(a), str(a.currency) || 'EGP')
             : (str(a.currency) || 'EGP');
+          const fxRates = (s.settings && s.settings.fxRates) || {};
+          const egpBalance = currency === 'EGP' ? balance
+            : (numOr(fxRates[currency]) > 0 ? money2(balance * numOr(fxRates[currency])) : '');
           return [
             str(a.name), labelOf(ACCOUNT_TYPE_LABELS, a.type), str(a.bankName),
             str(a.accountNo), currency, money2(a.openingBalance),
-            money2(mv.in), money2(mv.out), money2(balance),
+            money2(mv.in), money2(mv.out), money2(balance), egpBalance,
             a.active === false ? 'موقوف' : 'نشط'
           ];
         });
@@ -2979,7 +2990,8 @@
     {
       const columns = ['التاريخ', 'رقم الإذن', 'النوع', 'الحساب', 'طريقة الدفع',
         'الجهة', 'المشروع', 'البيان', 'المسؤول عن الصرف', 'التصنيف',
-        'داخل (جنيه)', 'خارج (جنيه)', 'رصيد الحساب بعد الحركة (جنيه)'];
+        'داخل (بعملة الحساب)', 'خارج (بعملة الحساب)',
+        'رصيد الحساب بعد الحركة (بعملة الحساب)', 'عملة الحساب'];
       const running = new Map(accounts.map(a => [a.id, numOr(a.openingBalance)]));
       const movementRows = [];
       const events = [];
@@ -3015,6 +3027,21 @@
           sortId: 'advance:' + str(m.advanceId)
         });
       }
+      if (typeof L.guaranteeCashMovements === 'function') {
+        for (const a of accounts) {
+          for (const m of tryLogic(() => L.guaranteeCashMovements(s, a.id), []) || []) {
+            events.push({
+              date: m.date, voucherNo: m.voucherNo || '', kind: 'guarantee',
+              accountId: a.id, method: 'خطاب ضمان',
+              partyNames: partyName(m.partyId), projectNames: projectName(m.projectId),
+              description: m.description || 'حركة غطاء / عمولة خطاب ضمان',
+              responsible: '', category: 'خطابات ضمان',
+              in: numOr(m.in), out: numOr(m.out),
+              sortId: 'guarantee:' + str(m.guaranteeId) + ':' + str(m.date)
+            });
+          }
+        }
+      }
       events.sort((a, b) => str(a.date).localeCompare(str(b.date)) ||
         str(a.voucherNo).localeCompare(str(b.voucherNo)) ||
         str(a.sortId).localeCompare(str(b.sortId)));
@@ -3026,11 +3053,13 @@
         movementRows.push([
           dateOnly(ev.date), str(ev.voucherNo),
           labelOf(Object.assign({}, TX_KIND_LABELS, {
-            advance: 'سلفة / عهدة', advance_settlement: 'رد نقدي من تسوية سلفة'
+            advance: 'سلفة / عهدة', advance_settlement: 'رد نقدي من تسوية سلفة',
+            guarantee: 'خطاب ضمان'
           }), ev.kind),
           account ? str(account.name) : str(ev.accountId), str(ev.method),
           ev.partyNames, ev.projectNames, str(ev.description), str(ev.responsible),
-          str(ev.category), money2(ev.in), money2(ev.out), after
+          str(ev.category), money2(ev.in), money2(ev.out), after,
+          account ? str(account.currency || 'EGP') : 'EGP'
         ]);
       }
       datasets.push(makeDataset('accountMovements', 'حركات الخزينة والبنوك', 'accounts', columns, movementRows));
@@ -3086,21 +3115,32 @@
       }
       if (!Array.isArray(summary)) {
         const groups = new Map();
-        for (const mv of arr(s.stockMoves)) {
-          const key = mv.materialId + '|' + (mv.locationId || 'main');
+        const groupFor = (mv, locationId) => {
+          const key = mv.materialId + '|' + (locationId || 'main');
           if (!groups.has(key)) {
             groups.set(key, {
               materialId: mv.materialId, material: materialById.get(mv.materialId),
-              locationId: mv.locationId || 'main',
-              locationLabel: !mv.locationId || mv.locationId === 'main'
-                ? 'المخزن الرئيسي' : 'مخزن موقع «' + projectName(mv.locationId) + '»',
+              locationId: locationId || 'main',
+              locationLabel: !locationId || locationId === 'main'
+                ? 'المخزن الرئيسي' : 'مخزن موقع «' + projectName(locationId) + '»',
               qty: 0, value: 0
             });
           }
-          const g = groups.get(key);
-          const sign = mv.kind === 'issue' ? -1 : 1;
-          g.qty += sign * numOr(mv.qty);
-          g.value += sign * numOr(mv.amount);
+          return groups.get(key);
+        };
+        for (const mv of arr(s.stockMoves)) {
+          const g = groupFor(mv, mv.locationId || 'main');
+          if (mv.kind === 'transfer') {
+            g.qty -= numOr(mv.qty);
+            g.value -= numOr(mv.amount);
+            const dest = groupFor(mv, mv.toLocationId || 'main');
+            dest.qty += numOr(mv.qty);
+            dest.value += numOr(mv.amount);
+          } else {
+            const sign = (mv.kind === 'issue' || mv.kind === 'supplier_return') ? -1 : 1;
+            g.qty += sign * numOr(mv.qty);
+            g.value += sign * numOr(mv.amount);
+          }
         }
         summary = [...groups.values()].map(g => Object.assign(g, {
           qty: Math.round(g.qty * 1000) / 1000,
@@ -3133,8 +3173,9 @@
     /* --- حركات المخازن --- */
     {
       const columns = ['التاريخ', 'الرقم', 'النوع', 'الصنف', 'كود الصنف', 'الوحدة',
-        'المخزن / الموقع', 'المشروع', 'كود المشروع', 'المورد',
-        'الكمية', 'سعر الوحدة (جنيه)', 'القيمة (جنيه)', 'المسؤول', 'ملاحظات'];
+        'المخزن / الموقع', 'المخزن المحول إليه', 'المشروع', 'كود المشروع', 'المورد',
+        'المستخلص / الفاتورة المرتبطة', 'الكمية', 'سعر الوحدة (جنيه)',
+        'القيمة (جنيه)', 'المسؤول', 'ملاحظات'];
       const locationLabel = (locationId) => {
         if (typeof L.locationLabel === 'function') {
           return tryLogic(() => L.locationLabel(s, locationId),
@@ -3151,10 +3192,12 @@
           return [
             dateOnly(mv.date), str(mv.number), labelOf(STOCK_KIND_LABELS, mv.kind),
             str(mat.name), str(mat.code), str(mat.unit),
-            locationLabel(mv.locationId), projectName(mv.projectId),
+            locationLabel(mv.locationId),
+            mv.toLocationId ? locationLabel(mv.toLocationId) : '',
+            projectName(mv.projectId),
             projectCodeById(mv.projectId), partyName(mv.supplierId),
-            numOr(mv.qty), money2(mv.unitPrice), money2(mv.amount),
-            str(mv.responsible), str(mv.notes)
+            str(mv.billingId), numOr(mv.qty), money2(mv.unitPrice), money2(mv.amount),
+            str(mv.responsible), str(mv.notes || mv.note)
           ];
         });
       datasets.push(makeDataset('stockMoves', 'حركات المخازن', 'warehouse', columns, rows));

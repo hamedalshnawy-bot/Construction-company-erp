@@ -213,7 +213,7 @@
   function actionRecordExists(action, data) {
     var item = (data && (data.item || data.tx)) || {};
     var id = item.id || (data && data.id);
-    if (!id) return false;
+    if (!id && !(action === 'saveChartAccount' && item.code)) return false;
     var map = { saveVoucher:'transactions', saveTransfer:'transactions',
       saveAccount:'accounts', saveParty:'parties', saveProject:'projects',
       saveBilling:'billings', saveBoqItem:'boqItems',
@@ -227,7 +227,12 @@
       saveChartAccount:'chartAccounts', saveManualEntry:'manualEntries',
       saveCashCount:'cashCounts', savePurchaseOrder:'purchaseOrders' };
     var table = map[action];
-    return !!(table && store[table] && store[table].some(function (x) { return x.id === id; }));
+    if (!table || !store[table]) return false;
+    if (action === 'saveChartAccount' && item.code)
+      return store[table].some(function (x) {
+        return x.id === id || String(x.code) === String(item.code).trim();
+      });
+    return store[table].some(function (x) { return x.id === id; });
   }
   function permissionGuard(action, data) {
     data = data || {};
@@ -1240,7 +1245,8 @@ function syncSourceAfterCancel(tx) {
   }
 
   function nextVoucherNo(kind) {
-    var prefix = kind === 'receipt' ? 'قبض' : kind === 'payment' ? 'صرف' : 'تحويل';
+    var prefix = kind === 'receipt' ? 'قبض' : kind === 'payment' ? 'صرف'
+      : kind === 'owner_in' ? 'صاحب-داخل' : kind === 'owner_out' ? 'صاحب-خارج' : 'تحويل';
     var max = store.transactions.filter(function (t) { return t.kind === kind; })
       .reduce(function (m, t) {
         var n = parseInt(String(t.voucherNo || '').split('-').pop(), 10);
@@ -1274,6 +1280,15 @@ function syncSourceAfterCancel(tx) {
     }
     var err = validateVoucherRefs(tx, getStateInternal(), existing, opts);
     if (err) return { ok: false, error: err };
+    if (!opts.internalSource && tx.confirmOverdraft !== true) {
+      var warnings = Logic.overdraftWarnings(getStateInternal(), tx, existing);
+      if (warnings.length)
+        return { ok: false, requiresConfirmation: true, warnings: warnings,
+          error: 'تنبيه: السند ده هيخلي ' + warnings.map(function (w) {
+            return '«' + w.accountName + '» رصيده ' + Logic.fmt(w.after) + ' ' + w.currency;
+          }).join(' و') + ' بالسالب. لو ده سحب على المكشوف مقصود، أكّد الحفظ' };
+    }
+    delete tx.confirmOverdraft;
     var perr = periodError(tx.date, existing ? 'تعديل سند' : 'تسجيل سند') ||
       (existing ? periodError(existing.date, 'تعديل سند') : null);
     if (perr) return { ok: false, error: perr };
@@ -1354,6 +1369,17 @@ function syncSourceAfterCancel(tx) {
     if (table === 'billings') {
       var archPerr = periodError(item.date, archived ? 'أرشفة مستخلص' : 'استعادة مستخلص');
       if (archPerr) return { ok: false, error: archPerr };
+      if (archived && item.status !== 'rejected') {
+        var archState = getStateInternal();
+        var archRem = Logic.billingRemaining(archState, item);
+        var archRet = Logic.retentionSummary(archState, {}).rows
+          .filter(function (r) { return r.billingId === item.id; })
+          .reduce(function (sum, r) { return sum + r.remaining; }, 0);
+        if (archRem > 0.005 || archRet > 0.005)
+          return { ok: false, error: 'المستخلص ده لسه مفتوح: متبقي ' +
+            Logic.fmt(archRem) + ' جنيه واحتجاز باقي ' + Logic.fmt(archRet) +
+            ' جنيه — الأرشفة دلوقتي هتخفيه من الشاشات وهو لسه فلوس حقيقية. سوّيه الأول أو سيبه ظاهر' };
+      }
     }
     Logic.setArchived(item, !!archived, Logic.localDate());
     audit(archived ? 'archive' : 'restore',
@@ -1458,8 +1484,14 @@ function syncSourceAfterCancel(tx) {
   function syncProjectValue(projectId) {
     if (!projectId || typeof Logic === 'undefined') return;
     var project = store.projects.find(function (x) { return x.id === projectId; });
-    if (project && Logic.hasBoq(getStateInternal(), projectId))
+    if (!project) return;
+    if (Logic.hasBoq(getStateInternal(), projectId)) {
+      if (project.manualContractValue == null)
+        project.manualContractValue = Number(project.contractValue || 0);
       project.contractValue = Logic.boqTotal(getStateInternal(), projectId);
+    } else if (project.manualContractValue != null) {
+      project.contractValue = Number(project.manualContractValue || 0);
+    }
   }
   function saveBoqItem(rawItem) {
     var item = Object.assign({}, rawItem || {});
@@ -1481,6 +1513,8 @@ function syncSourceAfterCancel(tx) {
     item.description = String(item.description).trim();
     saveItem('boqItems', item);
     syncProjectValue(item.projectId);
+    if (existing && existing.projectId !== item.projectId)
+      syncProjectValue(existing.projectId);
     audit(existing ? 'update' : 'create', 'boqItem', item.id,
       'بند مقايسة: ' + item.description, '');
     persist();
@@ -1537,6 +1571,8 @@ function syncSourceAfterCancel(tx) {
     var coExisting = store.changeOrders.find(function (x) { return x.id === item.id; });
     saveItem('changeOrders', item);
     syncProjectValue(item.projectId);
+    if (coExisting && coExisting.projectId !== item.projectId)
+      syncProjectValue(coExisting.projectId);
     audit(coExisting ? 'update' : 'create', 'changeOrder', item.id,
       (item.number || 'أمر تغيير') + ' — ' + Logic.fmt(item.total) + ' جنيه',
       'الحالة: ' + item.status + (item.approvedBy ? ' — اعتماد: ' + item.approvedBy : ''));
@@ -1617,10 +1653,10 @@ function syncSourceAfterCancel(tx) {
     const existing = data.id ? store.stockMoves.find(x => x.id === data.id) : null;
     if (existing && existing.receiptId)
       return { ok: false, error: 'الحركة دي جزء من إذن استلام مواد — عدّل إذن الاستلام نفسه من «كل الحركات» عشان المخزن ومستحق المورد يفضلوا مترابطين' };
-    if (existing && state.stockMoves.some(x => x.id !== existing.id &&
-        x.materialId === existing.materialId &&
-        String(x.date || '') > String(existing.date || '')))
-      return { ok: false, error: 'في حركات مخزن أحدث لنفس الصنف مبنية على رصيده ومتوسط تكلفته — عدّل أو احذف الأحدث الأول بالترتيب' };
+    if (existing) {
+      const chronology = Logic.stockMoveChangeError(state, existing, null);
+      if (chronology) return { ok: false, error: chronology };
+    }
     if (existing && existing.billingId) {
       const bil = Logic.byId(state.billings, existing.billingId);
       if (bil && Logic.billingPaid(state, bil) > 0.005)
@@ -1635,7 +1671,13 @@ function syncSourceAfterCancel(tx) {
       (raw.supplierId ? refError(state, 'parties', raw.supplierId, 'مورد حركة المخزن',
         { existingId: existing && existing.supplierId === raw.supplierId ? raw.supplierId : null }) : null) ||
       (raw.projectId ? refError(state, 'projects', raw.projectId, 'مشروع حركة المخزن',
-        { existingId: existing && existing.projectId === raw.projectId ? raw.projectId : null }) : null);
+        { existingId: existing && existing.projectId === raw.projectId ? raw.projectId : null }) : null) ||
+      (raw.toLocationId && raw.toLocationId !== 'main'
+        ? refError(state, 'projects', raw.toLocationId, 'مخزن وجهة حركة المخزن',
+          { existingId: existing && existing.toLocationId === raw.toLocationId ? raw.toLocationId : null }) : null) ||
+      (raw.kind === 'supplier_return' && raw.billingId
+        ? refError(state, 'billings', raw.billingId, 'فاتورة مرتجع المورد',
+          { existingId: existing && existing.billingId === raw.billingId ? raw.billingId : null }) : null);
     if (stockRefErr) return { ok: false, error: stockRefErr };
     if (!raw.id) raw.id = uid();
     if (existing) {
@@ -1648,7 +1690,9 @@ function syncSourceAfterCancel(tx) {
       raw.billingId = uid();
     if (!raw.number) {
       const prefix = raw.kind === 'in' ? 'وارد مخزن'
-        : raw.kind === 'issue' ? 'صرف مخزن' : 'مرتجع مخزن';
+        : raw.kind === 'issue' ? 'صرف مخزن'
+        : raw.kind === 'transfer' ? 'تحويل مخزن'
+        : raw.kind === 'supplier_return' ? 'مرتجع مورد' : 'مرتجع مخزن';
       raw.number = Logic.nextDocNo(state, 'stockMoves', prefix);
     }
     const stateWithout = existing ? Object.assign({}, state, {
@@ -1683,9 +1727,10 @@ function syncSourceAfterCancel(tx) {
   function savePurchaseRequest(item) {
     item = item || {};
     const existing = store.purchaseRequests.find(x => x.id === item.id);
-    if (existing && existing.status !== 'draft' &&
-        (state => (state.quotations || []).some(q => q.requestId === existing.id))(getStateInternal()))
-      return { ok: false, error: 'طلب الشراء ده عليه عروض أسعار أصلًا — ما ينفعش تعدّل بنوده، اعمل طلب جديد بالتعديل' };
+    if (existing) {
+      const editErr = Logic.purchaseRequestEditError(getStateInternal(), existing, item);
+      if (editErr) return { ok: false, error: editErr };
+    }
     const prPerr = periodError(item.date, existing ? 'تعديل طلب شراء' : 'تسجيل طلب شراء') ||
       (existing ? periodError(existing.date, 'تعديل طلب شراء') : null);
     if (prPerr) return { ok: false, error: prPerr };
@@ -1710,6 +1755,9 @@ function syncSourceAfterCancel(tx) {
     if (data.status === 'rejected' &&
         store.purchaseOrders.some(o => o.requestId === req.id && o.status !== 'cancelled'))
       return { ok: false, error: 'في أمر توريد معمول من الطلب ده — ما ينفعش يترفض بعد ما اتورّد منه' };
+    if (data.status === 'draft' && req.status === 'approved' &&
+        store.quotations.some(q => q.requestId === req.id))
+      return { ok: false, error: 'طلب الشراء ده عليه عروض أسعار — ما ينفعش يرجع مسودة وتتغير بنوده. اعمل طلب جديد بالتعديل' };
     req.status = data.status;
     req.decidedBy = String(data.decidedBy || '').trim();
     req.decidedAt = Logic.localDate();
@@ -2501,6 +2549,9 @@ function syncSourceAfterCancel(tx) {
       delete state.settings.wipePasswordHash;
     }
     var previousClosedThrough = closedThroughValue();
+    var closedRestoreErr = Logic.closedPeriodRestoreError(
+      getStateInternal(), state, previousClosedThrough);
+    if (closedRestoreErr) return { ok: false, error: closedRestoreErr };
     var safety = safetyDownload('قبل-الاستيراد',
       password && String(password).length >= 4 ? password : null);
     var finish = function (done) {
@@ -2933,6 +2984,28 @@ function syncSourceAfterCancel(tx) {
             money2(existingAcc && existingAcc.openingBalance) !== money2(accItem.openingBalance))
           return Promise.resolve({ ok: false, error: 'في فترة مقفلة لحد ' + closedThroughValue() +
             ' — رصيد أول مدة ما يتغيرش بأثر رجعي. افتح الفترة الأول' });
+        if (!['cash', 'bank', 'wallet', 'check'].includes(accItem.type))
+          return Promise.resolve({ ok: false, error: 'مكان الحساب مش معروف — اختار خزينة أو بنك أو محفظة أو شيكات تحت التحصيل' });
+        if (existingAcc) {
+          var accState = getStateInternal();
+          var accUsed = (accState.transactions || []).some(function (t) {
+              return (t.lines || []).some(function (l) { return l.accountId === existingAcc.id; }); }) ||
+            (accState.advances || []).some(function (a) {
+              return a.accountId === existingAcc.id ||
+                (a.settlements || []).some(function (x) { return x.accountId === existingAcc.id; }); }) ||
+            (accState.checks || []).some(function (c) { return c.accountId === existingAcc.id; }) ||
+            (accState.guarantees || []).some(function (g) { return g.accountId === existingAcc.id; }) ||
+            (accState.cashCounts || []).some(function (c) { return c.accountId === existingAcc.id; });
+          if ((Logic.currencyCodeOf(existingAcc) !== Logic.currencyCodeOf(accItem) ||
+               existingAcc.type !== accItem.type) &&
+              (accUsed || money2(existingAcc.openingBalance) !== 0))
+            return Promise.resolve({ ok: false, error: 'الحساب ده مستخدم أو له رصيد افتتاحي — تغيير عملته أو نوعه هيبوّظ القيود والسيولة بأثر رجعي. اعمل حساب جديد بالنوع والعملة الصح وسيب القديم زي ما هو' });
+          if (accItem.active === false && existingAcc.active !== false &&
+              Math.abs(Logic.accountBalance(accState, existingAcc.id)) > 0.005)
+            return Promise.resolve({ ok: false, error: 'الحساب ده رصيده ' +
+              Logic.fmt(Logic.accountBalance(accState, existingAcc.id)) +
+              ' — ما ينفعش يتعطل وهو فيه فلوس عشان ما تختفيش من «معايا كام». صفّي رصيده الأول' });
+        }
         auditSave('accounts', 'account', accItem,
           accItem.name + ' (' + Logic.currencyLabel(Logic.currencyCodeOf(accItem)) + ')');
         break;
@@ -2954,6 +3027,20 @@ function syncSourceAfterCancel(tx) {
           return Promise.resolve({ ok: false, error: 'في فترة مقفلة لحد ' + closedThroughValue() +
             ' — رصيد أول مدة ما يتغيرش بأثر رجعي. افتح الفترة الأول' });
         if (existingParty && pty.archived === undefined) pty.archived = existingParty.archived;
+        if (existingParty && existingParty.kind !== pty.kind) {
+          var partyState = getStateInternal();
+          var partyUsed = money2(existingParty.openingBalance) !== 0 ||
+            (partyState.billings || []).some(function (b) { return b.partyId === pty.id; }) ||
+            (partyState.transactions || []).some(function (t) {
+              return (t.allocations || []).some(function (a) { return a.partyId === pty.id; }); }) ||
+            (partyState.advances || []).some(function (a) { return a.partyId === pty.id; }) ||
+            (partyState.checks || []).some(function (c) { return c.partyId === pty.id; }) ||
+            (partyState.guarantees || []).some(function (g) { return g.partyId === pty.id; }) ||
+            (partyState.labor || []).some(function (r) { return r.workerId === pty.id; }) ||
+            (partyState.projects || []).some(function (pr) { return pr.clientId === pty.id; });
+          if (partyUsed)
+            return Promise.resolve({ ok: false, error: 'الجهة دي مستخدمة أو لها رصيد افتتاحي — تغيير نوعها هيقلب رصيدها وقيودها بأثر رجعي. اعمل جهة جديدة بالنوع الصح وسيب القديمة زي ما هي' });
+        }
         if (typeof Logic !== 'undefined' && Logic.assignPartyCode)
           Logic.assignPartyCode(store.parties, pty); // كود ثابت فريد (EMP-0001…)
         auditSave('parties', 'party', pty, (pty.code ? pty.code + ' — ' : '') + pty.name);
@@ -2990,6 +3077,16 @@ function syncSourceAfterCancel(tx) {
             return Promise.resolve({ ok: false, error: 'المشروع ده له نشاط في فترة مقفلة — قيمة التعاقد والاحتجاز والعميل وتاريخ البداية ما يتغيروش بأثر رجعي. افتح الفترة الأول' });
         }
         if (existingProject && prj.archived === undefined) prj.archived = existingProject.archived;
+        if (existingProject &&
+            store.boqItems.some(function (x) { return x.projectId === prj.id; }) &&
+            money2(prj.contractValue) !== money2(Logic.boqTotal(getStateInternal(), prj.id)))
+          return Promise.resolve({ ok: false, error: 'قيمة عقد المشروع ده جاية من المقايسة وأوامر التغيير المعتمدة (' +
+            Logic.fmt(Logic.boqTotal(getStateInternal(), prj.id)) +
+            ' جنيه) — عدّل بنود المقايسة أو اعمل أمر تغيير بدل ما تكتب قيمة يدوية هتتلغي' });
+        if (!store.boqItems.some(function (x) { return x.projectId === prj.id; }))
+          prj.manualContractValue = prj.contractValue;
+        else if (existingProject && existingProject.manualContractValue != null)
+          prj.manualContractValue = existingProject.manualContractValue;
         auditSave('projects', 'project', prj, prj.name);
         syncProjectValue(prj.id);
         break;
@@ -3008,6 +3105,9 @@ function syncSourceAfterCancel(tx) {
         var bperr = periodError(bil.date, existingBil ? 'تعديل مستخلص' : 'تسجيل مستخلص') ||
           (existingBil ? periodError(existingBil.date, 'تعديل مستخلص') : null);
         if (bperr) return Promise.resolve({ ok: false, error: bperr });
+        if (data.item && data.item.retentionPct !== undefined &&
+            Number(data.item.retentionPct || 0) === 0 &&
+            data.item.retention === undefined) bil.retention = 0;
         var prepared = Logic.prepareBilling(getStateInternal(), bil);
         if (prepared.error) return Promise.resolve({ ok: false, error: prepared.error });
         var billingRefErr = validateBillingRefs(prepared.item, getStateInternal(), existingBil);
@@ -3127,6 +3227,12 @@ function syncSourceAfterCancel(tx) {
         gua.coverAmount = Number(gua.coverAmount != null ? gua.coverAmount : gua.cover || 0);
         gua.cover = gua.coverAmount;
         gua.commission = Number(gua.commission || 0);
+        gua.guaranteeCashPosted = gua.guaranteeCashPosted === true;
+        gua.status = String(gua.status || 'ساري').trim() || 'ساري';
+        if (gua.guaranteeCashPosted && !gua.accountId)
+          return Promise.resolve({ ok: false, error: 'اختار البنك / الخزينة اللي اتخصم منها غطاء وعمولة خطاب الضمان، أو شيل علامة «الغطاء اتخصم فعلًا» لو ده تسجيل متابعة بس' });
+        if (gua.coverAmount > gua.amount)
+          return Promise.resolve({ ok: false, error: 'غطاء خطاب الضمان أكبر من مبلغ الضمان نفسه — راجع الأرقام' });
         if (!Number.isFinite(gua.amount) || gua.amount <= 0)
           return Promise.resolve({ ok: false, error: 'مبلغ خطاب الضمان لازم يكون أكبر من صفر' });
         if (!Number.isFinite(gua.coverAmount) || gua.coverAmount < 0 ||
@@ -3174,8 +3280,20 @@ function syncSourceAfterCancel(tx) {
           rec.lastPosted = existingRec.lastPosted || null;
         }
         rec.amount = Number(rec.amount);
-        rec.day = Number(rec.day || rec.dayOfMonth || 1);
+        rec.day = Number(rec.dayOfMonth || rec.day || 1);
         rec.dayOfMonth = rec.day;
+        if (rec.startDate && !Logic.isDateStr(rec.startDate))
+          return Promise.resolve({ ok: false, error: 'تاريخ بداية المصروف المتكرر مش صحيح' });
+        if (rec.startDate) rec.startPeriod = String(rec.startDate).slice(0, 7);
+        else if (rec.startPeriod && !/^\d{4}-(0[1-9]|1[0-2])$/.test(String(rec.startPeriod)))
+          return Promise.resolve({ ok: false, error: 'شهر بداية المصروف المتكرر مش صحيح' });
+        var recPostedErr = Logic.postedEditError(getStateInternal(), 'recurring', existingRec, rec);
+        if (recPostedErr) return Promise.resolve({ ok: false, error: recPostedErr });
+        if (rec.partyId) {
+          var recPartyErr = refError(getStateInternal(), 'parties', rec.partyId,
+            'جهة المصروف المتكرر', { existingId: existingRec && existingRec.partyId });
+          if (recPartyErr) return Promise.resolve({ ok: false, error: recPartyErr });
+        }
         if (!String(rec.name || '').trim())
           return Promise.resolve({ ok: false, error: 'اكتب اسم المصروف المتكرر' });
         if (!Number.isFinite(rec.amount) || rec.amount <= 0)
@@ -3231,6 +3349,16 @@ function syncSourceAfterCancel(tx) {
           return Promise.resolve({ ok: false, error: 'إجمالي يومية العمال لازم يكون أكبر من صفر' });
         if (lab.advances > lab.workers * lab.dailyWage)
           return Promise.resolve({ ok: false, error: 'سلف يومية العمال أكبر من إجمالي اليومية' });
+        if (lab.workerId) {
+          var labWorkerErr = refError(getStateInternal(), 'parties', lab.workerId,
+            'عامل اليومية', { existingId: existingLab && existingLab.workerId });
+          if (labWorkerErr) return Promise.resolve({ ok: false, error: labWorkerErr });
+        }
+        if (!lab.id) lab.id = uid('lab');
+        var laborSync = Logic.planLaborAdvanceSync(getStateInternal(), lab, existingLab);
+        if (laborSync.error) return Promise.resolve({ ok: false, error: laborSync.error });
+        Object.assign(lab, laborSync.item);
+        laborSync.advances.forEach(function (adv) { saveItem('advances', adv); });
         auditSave('labor', 'labor', lab, 'يومية عمال ' + (lab.date || ''));
         break;
       }
@@ -3245,17 +3373,19 @@ function syncSourceAfterCancel(tx) {
         var cashAccountErr = refError(getStateInternal(), 'accounts', cash.accountId,
           'حساب جرد الخزينة', { existingId: existingCash && existingCash.accountId });
         if (cashAccountErr) return Promise.resolve({ ok: false, error: cashAccountErr });
-        var cashTotal = 0;
         var denominations = cash.denominations && typeof cash.denominations === 'object'
           ? cash.denominations : {};
         for (var denom of Object.keys(denominations)) {
-          var d = Number(denom);
           var c = Number(denominations[denom]);
-          if (!Number.isFinite(d) || d <= 0 || !Number.isFinite(c) || c < 0)
+          if (!(denom === 'coins' || Logic.DENOMINATIONS.includes(Number(denom))) ||
+              !Number.isFinite(c) || c < 0)
             return Promise.resolve({ ok: false, error: 'فئات جرد الخزينة لازم تكون أرقامًا صحيحة' });
-          cashTotal += d * c;
         }
-        cash.total = money2(cashTotal);
+        cash.counted = Logic.countCash(denominations);
+        cash.total = cash.counted;
+        cash.bookBalance = Logic.accountStatement(getStateInternal(),
+          cash.accountId, { to: cash.date }).closing;
+        cash.diff = money2(cash.counted - cash.bookBalance);
         auditSave('cashCounts', 'cashCount', cash, 'جرد خزينة');
         break;
       }

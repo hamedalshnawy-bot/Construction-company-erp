@@ -122,8 +122,9 @@ test('متأخرات عملاء والتزامات وأقدر أصرف', () => {
   assert.strictEqual(late[0].daysLate, 47);
   const obl = Logic.obligations(s, '2026-12-17');
   assert.ok(obl.some(o => o.amount === 197000));
-  assert.ok(obl.some(o => o.amount === 70000));
-  assert.strictEqual(Logic.canSpend(s, 30, '2026-12-17'), 1410000 - 267000);
+  // الشيك الصادر 70,000 لنفس المورد مغطى من متبقي فاتورته، فلا يُعد مرتين
+  assert.ok(!obl.some(o => o.amount === 70000));
+  assert.strictEqual(Logic.canSpend(s, 30, '2026-12-17'), 1410000 - 197000);
 });
 
 test('عدّاد فئات النقدية', () => {
@@ -483,15 +484,14 @@ test('v11 أرشفة: المؤرشف يتخفى افتراضيًا ويظهر ب
   assert.ok(Logic.visibleItems(s.parties, false).some(p => p.id === 'sup1'));
 });
 
-test('v11 أرشفة مستخلص: يخرج من المتأخرات والالتزامات وأعمار الديون', () => {
+test('26.0.2 أرشفة مستخلص مفتوح: الفلوس ما تختفيش من المتأخرات والالتزامات', () => {
   const s = phase1State();
   assert.ok(Logic.overdueClients(s, TODAY).some(o => o.billing.id === 'bl1'));
   Logic.setArchived(s.billings.find(b => b.id === 'bl1'), true, TODAY);
-  assert.ok(!Logic.overdueClients(s, TODAY).some(o => o.billing.id === 'bl1'));
-  assert.strictEqual(Logic.aging(s, TODAY).d30 + Logic.aging(s, TODAY).current >= 0, true);
+  assert.ok(Logic.overdueClients(s, TODAY).some(o => o.billing.id === 'bl1'));
   const obsBefore = Logic.obligations(s, TODAY).length;
   Logic.setArchived(s.billings.find(b => b.id === 'bl2'), true, TODAY);
-  assert.ok(Logic.obligations(s, TODAY).length < obsBefore);
+  assert.strictEqual(Logic.obligations(s, TODAY).length, obsBefore);
 });
 
 test('v11 حذف فعلي مقيد بمن لا حركات له فقط', () => {
@@ -967,7 +967,8 @@ test('v12 قيود المستخلصات متوازنة وتظهر في قيود 
   assert.ok(se.lines.some(l => l.code === '4020' && l.credit === 5000));
   s.journal = s.transactions.map(t => Logic.buildJournal(s, t));
   const all = Logic.accountantJournal(s);
-  assert.strictEqual(all.length, s.journal.length + s.billings.length);
+  // + قيد افتتاحي مشتق من الأرصدة الافتتاحية + إعادة تصنيف الشيك المفتوح
+  assert.strictEqual(all.length, s.journal.length + s.billings.length + 2);
   const tb = Logic.trialBalance(all);
   const totD = tb.reduce((x, r) => x + r.debit, 0);
   const totC = tb.reduce((x, r) => x + r.credit, 0);
