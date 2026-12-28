@@ -412,10 +412,12 @@ td.amt,th.amt{text-align:left}
 
 /* ===== طباعة ===== */
 .print-head{display:none}
+@page{size:A4;margin:12mm}
 @media print{
+  thead{display:table-header-group} tr{break-inside:avoid}
   html{zoom:1 !important} /* الطباعة دايمًا 100% مهما كان حجم الشاشة */
   body{background:#fff;font-size:15px}
-  .topbar,.sidebar,.no-print,#toast-root,#modal-root,#close-prompt-root{display:none !important}
+  .topbar,.sidebar,.no-print,.persist-banner,#toast-root,#modal-root,#close-prompt-root{display:none !important}
   .main{margin:0;padding:10px}
   .card,.item-card,.stat-mini,.proj-card{box-shadow:none;border:1px solid #ccc;break-inside:avoid}
   .print-head{display:block;text-align:center;margin-bottom:14px}
@@ -788,3 +790,95 @@ input.field-invalid,select.field-invalid,textarea.field-invalid{
 @media (max-width:760px){
   .form-grid.journal-line,.form-grid.co-line{grid-template-columns:minmax(0,1fr)}
 }
+
+/* تنبيه فشل الحفظ المحلي: ثابت أعلى الشاشة وما بيختفيش */
+.persist-banner{position:sticky;top:calc(var(--top-h) + 8px);z-index:40;
+  border-width:2px}
+@media (max-width:900px){.persist-banner{top:8px}}
+
+/* ===== v26.1.0: الشبكة والمزامنة ===== */
+.network-card,.network-modal{min-width:0}
+.network-card h3,.network-modal h3{margin-top:22px}
+.network-status-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:4px 0 12px}
+.network-actions{align-items:center}
+.network-card .btn,.network-modal .btn{min-height:52px;justify-content:center}
+.network-card .btn.small-btn,.network-modal .btn.small-btn{min-height:44px}
+.network-pair-form{border:2px solid var(--line);border-radius:14px;
+  padding:18px;margin-top:16px;background:#f7fafd;min-width:0}
+.network-pair-form h3{margin-top:0}
+.network-pair-form .form-grid{grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr))}
+.network-pair-box{border:2px dashed var(--teal);border-radius:14px;background:#effaf6;
+  padding:18px;margin:12px 0;text-align:center;min-width:0}
+.network-pair-code{font-size:clamp(34px,9vw,54px);font-weight:900;letter-spacing:3px;
+  color:var(--navy-ink);line-height:1.25;overflow-wrap:anywhere}
+.network-addresses{display:flex;flex-direction:column;gap:10px;margin:12px 0;min-width:0}
+.network-address{display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+  background:#f7fafd;border:1.5px solid var(--line);border-radius:12px;padding:10px 14px;min-width:0}
+.network-address .num{font-size:22px;font-weight:900;color:var(--navy-ink);
+  overflow-wrap:anywhere;white-space:normal}
+.network-list{display:flex;flex-direction:column;min-width:0}
+.network-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+  padding:13px 4px;border-bottom:1px solid var(--line);min-width:0}
+.network-row:last-child{border-bottom:none}
+.network-row-main{flex:1 1 240px;min-width:0;overflow-wrap:anywhere}
+.network-row-actions{margin:0}
+.network-conflict{align-items:flex-start}
+.network-counts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));
+  gap:14px;margin:16px 0}
+.network-count{background:#f7fafd;border:1.5px solid var(--line);border-radius:14px;
+  padding:16px;text-align:center;min-width:0}
+.network-count .v{font-size:36px;font-weight:900;color:var(--navy-ink);line-height:1.2}
+.network-count .k{color:var(--muted);font-weight:700}
+.network-modal{max-width:760px}
+.auth-actions{flex-wrap:wrap}
+.auth-actions .btn{min-height:44px;justify-content:center}
+/* شارة حالة الشبكة في الشريط العلوي */
+#network-badge-slot{display:inline-flex;min-width:0;max-width:100%}
+.network-badge{display:inline-flex;align-items:center;gap:8px;border:1.5px solid var(--line);
+  background:#fff;border-radius:999px;padding:9px 16px;font-weight:900;font-size:15.5px;
+  color:var(--navy-ink);cursor:pointer;box-shadow:var(--shadow);min-height:44px;
+  max-width:100%;min-width:0;white-space:normal;text-align:center;line-height:1.35}
+.network-badge .network-dot{width:11px;height:11px;border-radius:50%;flex:none;background:var(--muted)}
+.network-badge.ok{border-color:#a7e8c3;color:var(--green-dark)}
+.network-badge.ok .network-dot{background:var(--green)}
+.network-badge.warn{border-color:#f5d9a0;color:#92400e;background:#fff8ea}
+.network-badge.warn .network-dot{background:var(--amber)}
+@media (max-width:900px){
+  .top-left{flex-wrap:wrap;justify-content:flex-end;max-width:100%;min-width:0}
+  .network-badge{font-size:14px;padding:7px 12px}
+}
+@media (max-width:560px){
+  .network-card{padding:18px 14px}
+  .network-modal{padding:20px 14px}
+  .network-pair-form{padding:14px 10px}
+  .network-row-main{flex-basis:100%}
+  .network-row .btn,.network-actions .btn{flex:1 1 auto}
+  .network-address .btn{flex:1 1 auto}
+  .top-left{flex:1 1 100%}
+  #network-badge-slot{flex:1 1 100%}
+  .network-badge{width:100%;justify-content:center}
+}
+
+/* 26.1.4: زر الحفظ مقفول أثناء الإرسال لمنع الدوسة المزدوجة */
+button.is-submitting,input.is-submitting{opacity:.55;cursor:wait!important}
+form[data-submitting="1"]{cursor:progress}
+
+/* 26.2.0: الوضع المبسط — المزيد */
+.nav-more-btn .nav-more-arrow{margin-inline-start:auto;font-size:15px;opacity:.9}
+.nav-more-items{display:none}
+.nav-more-items.open{display:block}
+@media (max-width:900px){
+  .nav-more-items.open{position:fixed;right:10px;left:10px;bottom:92px;z-index:70;
+    display:flex;flex-wrap:wrap;gap:4px;max-height:55vh;overflow-y:auto;padding:12px;
+    background:linear-gradient(180deg,var(--navy),#081f47);border:1.5px solid rgba(94,200,240,.45);
+    border-radius:18px;box-shadow:0 18px 44px rgba(7,26,58,.45)}
+  .nav-more-items.open .nav-group{flex-basis:100%;margin:8px 6px 2px}
+  .nav-more-items.open .nav-btn{flex:1 1 42%;justify-content:center}
+}
+
+/* 26.2.1: رابط تجهيز جهاز الموظف وتنبيه الوضع المبسط */
+.auth-employee-link{margin-top:18px;padding-top:16px;border-top:1px solid var(--line,#e2e8f0);text-align:center}
+.auth-employee-link .btn{margin-bottom:8px}
+.ui-mode-notice{flex-wrap:wrap;align-items:center}
+.ui-mode-notice .spacer{flex:1}
+@media (max-width:560px){.ui-mode-notice .btn{flex:1 1 auto}}

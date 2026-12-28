@@ -4,11 +4,14 @@
  * نافذة واحدة، قاعدة SQLite في مجلد بيانات المستخدم،
  * وكل التواصل مع الواجهة عبر IPC واحد آمن (contextIsolation).
  */
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const https = require('https');
 const db = require('./db');
 const Logic = require('../shared/logic');
+const { createNetwork } = require('./network');
+let network = null;
 
 /* سجل أخطاء محلي في مجلد بيانات المستخدم (error-log.txt) */
 function logError(where, err) {
@@ -22,6 +25,56 @@ function logError(where, err) {
 }
 process.on('uncaughtException', (err) => logError('uncaughtException', err));
 process.on('unhandledRejection', (err) => logError('unhandledRejection', err));
+
+function checkForUpdates() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (value) => { if (!settled) { settled = true; resolve(value); } };
+    const tooLarge = () => done({ ok: false,
+      error: 'رد GitHub أكبر من الحد المسموح (1MB) فأجهضنا الفحص — جرّب تاني' });
+    const req = https.get(
+      'https://api.github.com/repos/hamedalshnawy-bot/Construction-company-erp/releases/latest',
+      { headers: { Accept: 'application/vnd.github+json',
+        'User-Agent': 'Construction-ERP-' + Logic.APP_VERSION },
+        timeout: 12000 },
+      (res) => {
+        /* حد حجم صلب 1MB (26.0.6): نجهض أول ما نتجاوزه،
+         * سواء أعلنه Content-Length أو وصل في التدفق نفسه،
+         * فلا يتراكم رد ضخم في الذاكرة. */
+        const declared = Number(res.headers['content-length']);
+        if (Logic.updateResponseTooLarge(declared)) {
+          res.destroy(); req.destroy(); return tooLarge();
+        }
+        const chunks = [];
+        let received = 0;
+        res.on('data', chunk => {
+          received += chunk.length;
+          if (Logic.updateResponseTooLarge(received)) {
+            res.destroy(); req.destroy(); return tooLarge();
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          if (res.statusCode !== 200)
+            return done({ ok: false,
+              error: 'ما قدرتش أفحص التحديث — GitHub رد بـ' + res.statusCode });
+          try {
+            done(Logic.updateInfoFromRelease(
+              JSON.parse(Buffer.concat(chunks).toString('utf8')),
+              Logic.APP_VERSION));
+          } catch (e) {
+            done({ ok: false, error: 'رد GitHub مش مفهوم — جرّب تاني' });
+          }
+        });
+        res.on('error', () => { if (!settled) done({ ok: false,
+          error: 'ما قدرتش أفحص التحديث — راجع الإنترنت وجرّب تاني' }); });
+      });
+    req.on('timeout', () => req.destroy(new Error('انتهت مهلة الاتصال')));
+    req.on('error', err => done({ ok: false,
+      error: 'ما قدرتش أفحص التحديث — راجع الإنترنت وجرّب تاني (' +
+        String(err && err.message || err) + ')' }));
+  });
+}
 
 function createWindow() {
   let allowClose = false;
@@ -40,13 +93,32 @@ function createWindow() {
       sandbox: true
     }
   });
+  /* v26.0.4: مفيش نوافذ خارجية ولا تنقل برا صفحة البرنامج.
+   * تصدير PDF بيتم بـprintToPDF من نفس الصفحة فمش بيتأثر،
+   * ورسالة «هل تريد الحفظ؟» قبل الإغلاق زي ما هي تحت. */
+  const appPage = path.resolve(path.join(__dirname, '../renderer/index.html'));
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event, url) => {
+    let allowed = false;
+    try {
+      const target = new URL(url);
+      if (target.protocol === 'file:') {
+        const targetPath = path.resolve(
+          decodeURIComponent(target.pathname).replace(/^\/(?=[A-Za-z]:)/, ''));
+        allowed = process.platform === 'win32'
+          ? targetPath.toLowerCase() === appPage.toLowerCase()
+          : targetPath === appPage;
+      }
+    } catch (e) { allowed = false; }
+    if (!allowed) event.preventDefault();
+  });
   win.webContents.on('console-message', (event) => {
     const level = event && event.level, message = event && event.message;
     if (level === 'error' || level === 3) logError('renderer', message);
   });
   win.webContents.on('preload-error', (_e, preloadPath, err) => logError('preload ' + preloadPath, err));
   win.webContents.on('did-fail-load', (_e, code, desc) => logError('did-fail-load', code + ' ' + desc));
-  win.loadFile(path.join(__dirname, '../renderer/index.html'))
+  win.loadFile(appPage)
     .catch((err) => logError('loadFile', err));
 
   /* v25: قبل الإغلاق من زر X العلوي (أو Alt+F4) نسأل دائمًا:
@@ -116,9 +188,32 @@ function createWindow() {
   return win;
 }
 
+/* v26.0.4: نسخة واحدة بس من البرنامج؛ فتحه مرة تانية يركّز
+ * على النافذة الشغالة بدل نسخة تانية على نفس قاعدة البيانات. */
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (!win) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
+}
+
 app.whenReady().then(() => {
+  if (!gotSingleInstanceLock) return;
+  session.defaultSession.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));
   try {
     db.init(app.getPath('userData'));
+    /* 26.1.0: شبكة ومزامنة — رئيسي يشغّل خادم LAN، وموظف يعترض
+     * النداءات للرئيسي/صندوق الصادر، وجهاز واحد كما هو تمامًا. */
+    network = createNetwork({ db, userDataDir: app.getPath('userData'),
+      appVersion: Logic.APP_VERSION,
+      log: (where, err) => logError(where, err) });
+    network.init();
   } catch (err) {
     logError('db.init', err);
     dialog.showErrorBox('خطأ في قاعدة البيانات', String(err && err.message || err));
@@ -179,10 +274,56 @@ app.whenReady().then(() => {
           pageSize: 'A4',
           landscape: !!data.landscape,
           margins: { marginType: 'default' },
-          preferCSSPageSize: true
+          preferCSSPageSize: true,
+          displayHeaderFooter: true,
+          headerTemplate: '<span></span>',
+          footerTemplate: '<div style="font-size:9px;width:100%;text-align:center;color:#666">صفحة <span class="pageNumber"></span> من <span class="totalPages"></span></div>'
         });
         fs.writeFileSync(r.filePath, pdf);
         return { ok: true, path: r.filePath, bytes: pdf.length };
+      }
+      if (action === 'openExternal') {
+        if (!data || data.sessionToken !== db.getSessionToken())
+          return { ok: false, error: 'جلسة غير موثقة' };
+        let url;
+        try { url = new URL(String(data.url || '')); } catch (e) {
+          return { ok: false, error: 'رابط غير صالح' };
+        }
+        if (url.protocol !== 'https:' || url.hostname !== 'github.com')
+          return { ok: false, error: 'الرابط الخارجي المسموح هو GitHub بس' };
+        await shell.openExternal(url.toString());
+        return { ok: true };
+      }
+      if (action === 'checkForUpdates') {
+        if (!data || data.sessionToken !== db.getSessionToken())
+          return { ok: false, error: 'جلسة غير موثقة' };
+        const info = await checkForUpdates();
+        return Object.assign(info, { state: db.getState() });
+      }
+      /* أكشنز الشبكة والمزامنة محلية دائمًا (إعداد/حالة/اقتران)،
+       * وبعدها اعتراض وضع الموظف: تمرير للرئيسي أو صندوق صادر. */
+      if (network && String(action).indexOf('network') === 0) {
+        if (!data || data.sessionToken !== db.getSessionToken())
+          return { ok: false, error: 'جلسة غير موثقة' };
+        const localUser = db.currentLocalUser();
+        const ctx = { isAdmin: !!(localUser && localUser.role === 'admin'),
+          localUser };
+        const netResult = await network.localAction(action, data, ctx);
+        if (netResult) {
+          if (!netResult.network) netResult.network = network.status(ctx);
+          return netResult;
+        }
+      }
+      if (network) {
+        const intercepted = await network.intercept(action, data);
+        if (intercepted) {
+          if (!intercepted.network) {
+            const localUser = db.currentLocalUser();
+            intercepted.network = network.status(
+              { isAdmin: !!(localUser && localUser.role === 'admin') });
+          }
+          return intercepted;
+        }
       }
       return db.handle(action, data);
     } catch (err) {
@@ -198,4 +339,7 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
+});
+app.on('before-quit', () => {
+  try { if (network) network.shutdown(); } catch (e) { /* إغلاق هادئ */ }
 });

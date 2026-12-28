@@ -309,7 +309,7 @@ test('v25 سجل حركة ومرفقات ونسخ: آخر تعديل وأقسا�
   assert.strictEqual(Logic.normalizeBackupKeep(999), 365);
   assert.deepStrictEqual(Logic.backupScheduleOf({ backupSchedule:
     { mode: 'daily', folder: 'E:\\Backup', keep: 14 } }),
-    { mode: 'daily', folder: 'E:\\Backup', keep: 14 });
+    { mode: 'daily', folder: 'E:\\Backup', keep: 14, encrypt: true });
 });
 
 function freshDb() {
@@ -428,6 +428,8 @@ test('v25 تكامل DB: مرفقات جهة وشيك وسلفة وضمان وط
 
 test('v25 تكامل DB: نسخ يومي لمجلد مختار واحتفاظ وتنظيف آمن وحالة ظاهرة', () => {
   const { dir, call } = freshDb();
+  assert.strictEqual(call('setupPasswords',
+    { openPassword: 'admin123', wipePassword: 'wipe123' }).ok, true);
   const folder = path.join(dir, 'flash-backup');
   fs.mkdirSync(folder, { recursive: true });
   for (const name of [
@@ -440,7 +442,7 @@ test('v25 تكامل DB: نسخ يومي لمجلد مختار واحتفاظ و
     { mode: 'daily', folder, keep: 2 } } });
   assert.strictEqual(r.ok, true, r.error);
   assert.deepStrictEqual(r.state.settings.backupSchedule,
-    { mode: 'daily', folder, keep: 2 });
+    { mode: 'daily', folder, keep: 2, encrypt: true });
   r = call('runScheduledBackup', { force: true });
   assert.strictEqual(r.ok, true, r.error);
   assert.ok(r.backupPath.startsWith(folder));
@@ -494,7 +496,7 @@ test('v25 نسخة المتصفح: نفس الاستيراد والمرفقات 
   const storage = new Map();
   const downloads = [];
   const context = {
-    console, setTimeout, clearTimeout, TextEncoder, TextDecoder,
+    console, setTimeout, clearTimeout, TextEncoder, TextDecoder, btoa, atob,
     crypto: require('crypto').webcrypto,
     localStorage: {
       getItem: (k) => storage.has(k) ? storage.get(k) : null,
@@ -552,6 +554,9 @@ test('v25 نسخة المتصفح: نفس الاستيراد والمرفقات 
   assert.strictEqual(r.ok, true, r.error);
   assert.ok(r.state.auditLog.some(a => a.action === 'print'));
 
+  r = await call('setupPasswords',
+    { openPassword: 'admin123', wipePassword: 'wipe123' });
+  assert.strictEqual(r.ok, true, r.error);
   r = await call('saveSettings', { settings: { backupSchedule:
     { mode: 'daily', folder: '', keep: 9 } } });
   assert.strictEqual(r.ok, true, r.error);

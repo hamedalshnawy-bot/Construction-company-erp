@@ -318,7 +318,7 @@ test('v26 إقفال فترة: تعديل قديم أو نقل تاريخه مم
 test('v26 واجهة: شريط علوي وقوائم ونسخ مبلغ وعدّادات وهوية ثابتة', () => {
   const app = read('src/renderer/app.js');
   const css = read('src/renderer/styles.css');
-  assert.match(app, /26\.0\.1/);
+  assert.match(app, /26\.0\.4/);
   assert.match(app, /محاسب حامد الشناوي/);
   assert.match(app, /01113210087/);
   assert.match(app, /أحمد المنزلاوي/);

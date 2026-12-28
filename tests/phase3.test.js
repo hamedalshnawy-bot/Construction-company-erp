@@ -169,13 +169,17 @@ test('v13 نسخ مجدول: استحقاق يومي/أسبوعي وتنبيه �
   assert.strictEqual(Logic.scheduledBackupDue(
     { backupSchedule: { mode: 'off' } }, '2026-12-18'), false);
   assert.strictEqual(Logic.scheduledBackupDue(
-    { backupSchedule: { mode: 'daily' }, lastBackupAt: '2026-12-17T09:00:00Z' },
+    { backupSchedule: { mode: 'daily' }, lastScheduledBackupAt: '2026-12-17T09:00:00Z' },
     '2026-12-18'), true);
   assert.strictEqual(Logic.scheduledBackupDue(
-    { backupSchedule: { mode: 'daily' }, lastBackupAt: '2026-12-18T09:00:00Z' },
+    { backupSchedule: { mode: 'daily' }, lastScheduledBackupAt: '2026-12-18T09:00:00Z' },
     '2026-12-18'), false);
   assert.strictEqual(Logic.scheduledBackupDue(
-    { backupSchedule: { mode: 'weekly' }, lastBackupAt: '2026-12-10' },
+    { backupSchedule: { mode: 'weekly' }, lastScheduledBackupAt: '2026-12-10' },
+    '2026-12-18'), true);
+  /* نسخة أمان داخلية اليوم لا تؤخر أول نسخة مجدولة خارجية */
+  assert.strictEqual(Logic.scheduledBackupDue(
+    { backupSchedule: { mode: 'daily' }, lastBackupAt: '2026-12-18T09:00:00Z' },
     '2026-12-18'), true);
   assert.ok(Logic.backupStaleAlert(
     { backupSchedule: { mode: 'daily' }, lastBackupAt: '2026-12-01' }, '2026-12-18'));
@@ -337,6 +341,7 @@ test('v13 تكامل: نسخة مشفرة حقيقية وباسورد غلط م�
     'construction-erp');
   // جدولة في مجلد مختار
   const schedDir = path.join(dir, 'my-backups');
+  call('setupPasswords', { openPassword: 'admin123', wipePassword: 'wipe123' });
   call('saveSettings', { settings: { backupSchedule: { mode: 'daily', folder: schedDir } } });
   r = call('runScheduledBackup', { force: true });
   assert.strictEqual(r.ok, true, r.error);

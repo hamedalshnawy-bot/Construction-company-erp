@@ -4,9 +4,13 @@
  * يطابق عقد window.api.call(action, data) => Promise المستخدم في الواجهة،
  * وينفذ نفس منطق src/main/db.js لكن بحفظ الحالة في localStorage
  * على جهاز المستخدم (بدون إنترنت وبدون تنصيب).
- * الباسوردات مجزأة بـ SHA-256 مع ملح، ولا تُحفظ كنص صريح أبدًا.
+ * الباسوردات مجزأة بـ PBKDF2-HMAC-SHA256 (210 ألف دورة، WebCrypto)
+ * مع ملح عشوائي، ولا تُحفظ كنص صريح أبدًا. الهاشات القديمة
+ * SHA-256 بملح (salt:hash) تفضل شغالة وتترحّل لـ PBKDF2 عند
+ * أول دخول ناجح، من غير ما تقفل البيانات على صاحبها.
  */
 (function () {
+  var APP_VERSION = '26.2.4';
   var STORAGE_KEY = 'construction-erp-v1';
   var TABLES = ['accounts', 'parties', 'projects', 'transactions', 'checks',
     'billings', 'budgets', 'advances', 'guarantees', 'recurring', 'labor', 'cashCounts',
@@ -21,13 +25,23 @@
   }
 
   function emptyStore() {
-    var store = { settings: {}, journal: [] };
+    var store = { settings: {}, journal: [], completedSubmissions: {} };
     TABLES.forEach(function (t) { store[t] = []; });
     return store;
   }
 
   var store = null;
   var currentUserId = null;
+  var sessionBackupPassword = '';
+  /* 26.2.2: منع تكرار دائم داخل store نفسه، فيُحفظ مع البيانات
+   * في localStorage ولا يضيع بإعادة فتح الصفحة. لا يخرج في
+   * getState أو النسخة الاحتياطية، ويُمسح عند المسح/الاسترجاع. */
+  var COMPLETED_SUBMISSION_KEEP = 2000;
+  var COMPLETED_SUBMISSION_MAX_AGE_MS = 365 * 24 * 60 * 60 * 1000;
+  var activeSubmissions = new Map();
+  /* 26.1.3: كاش اشتقاق قيود مربوط بمراجعة الحفظ والمستخدم */
+  var dataRevision = 0;
+  var derivedJournalCache = null;
   function load() {
     if (store) return store;
     var raw = null;
@@ -58,11 +72,23 @@
       store.settings.taxRates = { vat: 14, schedule: 8, withholding: 1 };
       store.settings.idleLockMinutes = 0;
       store.settings.dataSchemaVersion = 26;
+      store.settings.backupSetupState = 'pending';
+      store.settings.uiModeNoticeSeen = true; /* تثبيت جديد: لا تنبيه تغيير قائمة */
       seedDemo();
       persist();
     }
     TABLES.forEach(function (t) { if (!Array.isArray(store[t])) store[t] = []; });
     if (!Array.isArray(store.journal)) store.journal = [];
+    if (!store.completedSubmissions ||
+        typeof store.completedSubmissions !== 'object' ||
+        Array.isArray(store.completedSubmissions))
+      store.completedSubmissions = {};
+    pruneCompletedSubmissions();
+    /* v26.0.4: إصلاح مدفوع المستخلصات القديمة مرة واحدة على
+     * البيانات المرحّلة أصلًا (schema 26). الترحيل الأقدم من كده
+     * بيعدي على migrateStateV26 اللي فيه نفس الإصلاح بعد نسخة الأمان. */
+    if (Number(store.settings.dataSchemaVersion || 0) === 26)
+      repairPaidBaselinesOnce();
     /* ترحيل v25 -> v26 لا ينزّل نسخة الأمان إلا للمدير أو عند
      * غياب أي باسورد/مستخدمين، حتى لا تصل نسخة كاملة لغير مخوّل. */
     if (!store.settings.openPasswordHash &&
@@ -78,8 +104,15 @@
     return store;
   }
   function migrateBrowserV26IfNeeded() {
-    if (typeof Logic === 'undefined' ||
-        Number(store.settings.dataSchemaVersion || 0) === V26_SCHEMA_VERSION) return false;
+    if (typeof Logic === 'undefined') return false;
+    var plan = Logic.migrationPlan(
+      Number(store.settings.dataSchemaVersion || 0) || V26_SCHEMA_VERSION);
+    if (!plan.ok) {
+      store.settings.lastMigrationError = plan.error;
+      persist();
+      return false;
+    }
+    if (Number(store.settings.dataSchemaVersion || 0) === V26_SCHEMA_VERSION) return false;
     {
       var migrationState = { settings: Object.assign({}, store.settings),
         journal: store.journal };
@@ -87,15 +120,19 @@
       var migration = migrateStateV26(cloneJson(migrationState));
       if (!migration.changed) {
         store.settings.dataSchemaVersion = V26_SCHEMA_VERSION;
+        store.settings.paidBaselineRepairV2604 = true;
         store.settings.lastMigrationError = '';
         persist();
       } else if (safetyDownload('قبل-ترحيل-v26').ok) {
         TABLES.forEach(function (t) { store[t] = migration.state[t] || []; });
         store.journal = migration.state.journal || [];
         store.settings.dataSchemaVersion = V26_SCHEMA_VERSION;
+        store.settings.paidBaselineRepairV2604 = true;
         store.settings.lastMigrationError = '';
         audit('update', 'data', null, 'ترحيل البيانات إلى v26',
-          'اتنزّلت نسخة أمان قبل الترحيل — ' + PLAIN_BACKUP_WARNING);
+          'اتنزّلت نسخة أمان قبل الترحيل — ' + PLAIN_BACKUP_WARNING +
+          ((migration.warnings || []).length
+            ? ' — ' + migration.warnings.join('؛ ') : ''));
         persist();
       } else {
         store.settings.lastMigrationError =
@@ -105,37 +142,258 @@
     }
     return Number(store.settings.dataSchemaVersion || 0) === V26_SCHEMA_VERSION;
   }
+  /* قرار IndexedDB (26.0.6): اتقيّم وما اتنفذش في الإصدار ده.
+   * load() متزامن في كل المسارات، والتحويل لـ IndexedDB محتاج
+   * إقلاع async وترحيل بيانات localStorage الحالية ومسار رجوع
+   * آمن لو الترحيل فشل في النص — أي غلطة فيه ممكن تقفل بيانات
+   * المستخدم برا البرنامج. الاكتفاء هنا بحماية صريحة: كشف فشل
+   * الحفظ بدري، منع العمليات الخطرة طول ما الحفظ فاشل، تنبيه
+   * ثابت في الواجهة مع زر تنزيل نسخة وزر إعادة محاولة. ترحيل
+   * IndexedDB يتعمل لوحده بإصدار مستقل واختبارات ترحيل حقيقية. */
+  function serializeStore() {
+    var snapshot = Object.assign({}, store);
+    Object.keys(snapshot).forEach(function (k) {
+      if (k.indexOf('__') === 0) delete snapshot[k];
+    });
+    return JSON.stringify(snapshot);
+  }
+  /* لقطة قبل عملية كبيرة (استيراد/مسح): لو الحفظ فشل بعد
+   * التنفيذ نرجع بالحالة اللي في الذاكرة للي كانت على القرص،
+   * بدل ما البرنامج يكمل على بيانات مش محفوظة ومختلفة. */
+  function snapshotStore() { return serializeStore(); }
+  function restoreStore(json) {
+    var prev = JSON.parse(json);
+    Object.keys(store).forEach(function (k) {
+      if (k.indexOf('__') !== 0) delete store[k];
+    });
+    Object.assign(store, prev);
+    persist();
+  }
+  /* 26.2.3: تأجيل الكتابة أثناء حفظ بمعرف إرسال. العملية كانت
+   * تُكتب أولًا ثم سجل منع التكرار في كتابة ثانية، فلو امتلأ
+   * التخزين بينهما قال البرنامج «اتلغت» وهي مسجلة فعلًا وظهرت
+   * بعد إعادة الفتح. دلوقتي persist() أثناء التأجيل تعلّم
+   * «في تغيير» بس، والكتابة الحقيقية واحدة في نهاية handle()
+   * بعد إضافة سجل منع التكرار، فإما العملية والسجل معًا على
+   * القرص أو لا شيء منهما، والتراجع عند الفشل حقيقي لأن
+   * القرص لم يتغير أصلًا أثناء العملية. */
+  var persistDeferDepth = 0;
+  var persistDeferredDirty = false;
   function persist() {
+    dataRevision += 1;
+    derivedJournalCache = null;
+    if (persistDeferDepth > 0) {
+      persistDeferredDirty = true;
+      /* لو الحفظ كان واقفًا أصلًا، لا ندّعي نجاحًا: persistGuard
+       * يمنع العملية برسالة التخزين بدل تنفيذها على وهم. */
+      return !store.__persistFailed;
+    }
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+      localStorage.setItem(STORAGE_KEY, serializeStore());
       store.__persistFailed = false;
+      store.__persistErrorAt = '';
+      store.__persistErrorName = '';
+      return true;
     } catch (e) {
       // مساحة ممتلئة أو التخزين مقفول: نعلّم الحالة والواجهة تحذّر المستخدم
       store.__persistFailed = true;
+      store.__persistErrorAt = new Date().toISOString();
+      store.__persistErrorName = String((e && e.name) || 'StorageError');
+      return false;
     }
   }
 
-  /* ---------- باسوردات: تجزئة SHA-256 بملح ---------- */
+  function pruneCompletedSubmissions(nowMs) {
+    if (!store || !store.completedSubmissions) return;
+    var now = Number(nowMs) || Date.now();
+    var entries = Object.entries(store.completedSubmissions)
+      .filter(function (e) {
+        return e[1] && typeof e[1] === 'object' &&
+          Number(e[1].at || 0) >= now - COMPLETED_SUBMISSION_MAX_AGE_MS;
+      })
+      .sort(function (a, b) {
+        return Number(b[1].at || 0) - Number(a[1].at || 0);
+      })
+      .slice(0, COMPLETED_SUBMISSION_KEEP);
+    store.completedSubmissions = Object.fromEntries(entries);
+  }
+  function enrichSubmissionResult(result, action, data) {
+    if (!result || result.ok === false || !result.state) return result;
+    if (action === 'saveVoucher' && data && data.tx && data.tx.id) {
+      var tx = (result.state.transactions || []).find(function (t) {
+        return t.id === data.tx.id;
+      });
+      if (tx) {
+        result.txId = tx.id;
+        if (tx.voucherNo) result.voucherNo = tx.voucherNo;
+      }
+    }
+    return result;
+  }
+  function durableSubmissionResult(result) {
+    function clean(value, key) {
+      if (key === 'state') return undefined;
+      if (['password', 'currentPassword', 'newPassword', 'openPassword',
+           'wipePassword', 'sessionToken', 'dataBase64', 'json']
+          .indexOf(key) >= 0) return undefined;
+      if (Array.isArray(value))
+        return value.map(function (v) { return clean(v, ''); });
+      if (value && typeof value === 'object') {
+        var out = {};
+        Object.keys(value).forEach(function (k) {
+          var c = clean(value[k], k);
+          if (c !== undefined) out[k] = c;
+        });
+        return out;
+      }
+      return value === undefined ? null : value;
+    }
+    var stored = clean(cloneJson(result || { ok: true }), '');
+    if (result && result.state) stored.__hasState = true;
+    if (JSON.stringify(stored).length > 65536) {
+      var summary = { ok: stored.ok !== false,
+        __hasState: !!stored.__hasState, resultSummaryOnly: true };
+      ['id', 'txId', 'voucherNo', 'number', 'attachmentId',
+       'closedThrough', 'imported', 'message', 'backupName',
+       'encrypted', 'warning'].forEach(function (k) {
+        if (stored[k] !== undefined) summary[k] = stored[k];
+      });
+      return summary;
+    }
+    return stored;
+  }
+  /* طول ما الحفظ في localStorage فاشل، الحالة اللي في الذاكرة
+   * مش مضمونة على القرص: نمنع أي تعديل (مسح/استيراد/حذف/حفظ/
+   * باسوردات/إقفال) عشان المستخدم ما يشتغلش على بيانات هتختفي
+   * أو تتبدل عند إعادة الفتح. المسموح بس: القراءة والدخول
+   * والخروج وتنزيل نسخة احتياطية وحذف مرفق (بيفضّي مساحة
+   * وطريق استرداد) وإعادة محاولة الحفظ. قبل المنع بنجرّب
+   * الحفظ مرة تانية — لو المساحة اتفضّت برا البرنامج،
+   * العملية تكمل عادي والمنع يتشال لوحده. */
+  var PERSIST_ALLOWED_ACTIONS = ['getState', 'login', 'logout',
+    'retryPersist', 'exportBackup', 'exportEncryptedBackup',
+    'manualBackup', 'runScheduledBackup', 'openAttachment',
+    'deleteAttachment', 'runIntegrityCheck', 'checkForUpdates',
+    'openExternal', 'recordPrint', 'recordExport',
+    'chooseBackupFolder'];
+  function persistGuard(action) {
+    if (!store || !store.__persistFailed) return null;
+    if (PERSIST_ALLOWED_ACTIONS.indexOf(action) >= 0) return null;
+    if (persist()) return null;
+    return { ok: false, persistFailed: true, storageBlocked: true,
+      error: 'الحفظ في متصفحك واقف (المساحة ممتلئة أو التخزين مقفول) — ' +
+        'العملية دي اتمنعت عشان بياناتك ما تضيعش. نزّل نسخة احتياطية ' +
+        'من التنبيه اللي فوق، فضّي مساحة أو احذف مرفقات كبيرة، ' +
+        'وبعدين دوس «حاول الحفظ تاني»',
+      state: getState() };
+  }
+
+  /* ---------- باسوردات: PBKDF2-HMAC-SHA256 (WebCrypto) ----------
+   * الصيغة الجديدة: pbkdf2-sha256$210000$<ملح hex>$<هاش hex>
+   * الصيغة القديمة: <ملح hex>:<SHA-256 hex> — تتحقق وتترحّل
+   * للجديدة عند أول دخول ناجح (upgradePasswordHash تحت).
+   * المقارنة ثابتة الزمن، وعدد الدورات المخزن له سقف عشان
+   * هاش متلاعب فيه ما يعلّقش الدخول. */
+  var PBKDF2_ITERATIONS = 210000;
+  var PBKDF2_MAX_ITERATIONS = 2000000;
+  function bytesToHex(bytes) {
+    return Array.from(bytes).map(function (b) {
+      return b.toString(16).padStart(2, '0');
+    }).join('');
+  }
+  function hexToBytes(hex) {
+    var text = String(hex || '');
+    if (!/^[0-9a-fA-F]+$/.test(text) || text.length % 2) return null;
+    var out = new Uint8Array(text.length / 2);
+    for (var i = 0; i < out.length; i++)
+      out[i] = parseInt(text.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
   function randomSalt() {
     var a = new Uint8Array(16);
     crypto.getRandomValues(a);
-    return Array.from(a).map(function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+    return bytesToHex(a);
+  }
+  function timingSafeEqualHex(a, b) {
+    var x = String(a || ''), y = String(b || '');
+    var diff = x.length ^ y.length;
+    var len = Math.max(x.length, y.length);
+    for (var i = 0; i < len; i++)
+      diff |= (x.charCodeAt(i % (x.length || 1)) || 0) ^
+        (y.charCodeAt(i % (y.length || 1)) || 0);
+    return diff === 0;
   }
   function sha256(text) {
     return crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)).then(function (buf) {
-      return Array.from(new Uint8Array(buf)).map(function (b) {
-        return b.toString(16).padStart(2, '0');
-      }).join('');
+      return bytesToHex(new Uint8Array(buf));
     });
+  }
+  function pbkdf2Hex(password, saltBytes, iterations) {
+    return crypto.subtle.importKey('raw',
+      new TextEncoder().encode(String(password)), 'PBKDF2', false,
+      ['deriveBits']).then(function (key) {
+        return crypto.subtle.deriveBits(
+          { name: 'PBKDF2', salt: saltBytes, iterations: iterations,
+            hash: 'SHA-256' }, key, 256);
+      }).then(function (bits) { return bytesToHex(new Uint8Array(bits)); });
   }
   function hashPassword(password) {
     var salt = randomSalt();
-    return sha256(salt + ':' + String(password)).then(function (hash) { return salt + ':' + hash; });
+    return pbkdf2Hex(password, hexToBytes(salt), PBKDF2_ITERATIONS)
+      .then(function (hash) {
+        return 'pbkdf2-sha256$' + PBKDF2_ITERATIONS + '$' + salt + '$' + hash;
+      });
+  }
+  /* يرجع { ok, needsUpgrade } — needsUpgrade لما الهاش قديم
+   * SHA-256 أو دوراته أقل من المعيار الحالي. */
+  function verifyPasswordDetailed(password, stored) {
+    var fail = { ok: false, needsUpgrade: false };
+    if (!stored) return Promise.resolve(fail);
+    var text = String(stored);
+    if (text.indexOf('pbkdf2-sha256$') === 0) {
+      var parts = text.split('$');
+      var iterations = Number(parts[1]);
+      var saltBytes = hexToBytes(parts[2]);
+      if (parts.length !== 4 || !Number.isInteger(iterations) ||
+          iterations < 1 || iterations > PBKDF2_MAX_ITERATIONS ||
+          !saltBytes || saltBytes.length < 8 || !hexToBytes(parts[3]))
+        return Promise.resolve(fail);
+      return pbkdf2Hex(password, saltBytes, iterations).then(function (hash) {
+        var ok = timingSafeEqualHex(hash, parts[3].toLowerCase());
+        return { ok: ok,
+          needsUpgrade: ok && iterations < PBKDF2_ITERATIONS };
+      }).catch(function () { return fail; });
+    }
+    var legacy = text.split(':');
+    if (legacy.length !== 2 || !hexToBytes(legacy[0]) ||
+        !hexToBytes(legacy[1]))
+      return Promise.resolve(fail);
+    return sha256(legacy[0] + ':' + String(password)).then(function (hash) {
+      var ok = timingSafeEqualHex(hash, legacy[1].toLowerCase());
+      return { ok: ok, needsUpgrade: ok };
+    }).catch(function () { return fail; });
   }
   function verifyPassword(password, stored) {
-    if (!stored) return Promise.resolve(false);
-    var parts = String(stored).split(':');
-    return sha256(parts[0] + ':' + String(password)).then(function (hash) { return hash === parts[1]; });
+    return verifyPasswordDetailed(password, stored)
+      .then(function (r) { return r.ok; });
+  }
+  /* ترحيل هاش قديم بعد دخول ناجح: أي فشل (WebCrypto أو حفظ)
+   * يسيب الهاش القديم شغال زي ما هو — الدخول ما يفشلش
+   * والبيانات ما تتقفلش بسبب الترحيل. */
+  function upgradePasswordHash(password, apply) {
+    return hashPassword(password).then(function (hash) {
+      apply(hash);
+      persist();
+    }).catch(function () { /* الهاش القديم يفضل شغال */ });
+  }
+
+  /* قفل خمول افتراضي 15 عند أول تعيين باسورد فتح فقط (26.0.6)،
+   * دون تغيير أي مدة ظبطها المستخدم بنفسه قبلها. */
+  function applyDefaultIdleLockOnFirstPassword(hadOpenPassword) {
+    if (hadOpenPassword || store.settings.idleLockConfigured) return false;
+    store.settings.idleLockMinutes = Logic.DEFAULT_IDLE_LOCK_MINUTES;
+    store.settings.idleLockConfigured = true;
+    return true;
   }
 
   /* ---------- الحالة كما تتوقعها الواجهة ---------- */
@@ -143,6 +401,7 @@
     load();
     var state = { settings: {
       companyName: store.settings.companyName || '',
+      appVersion: Logic.APP_VERSION,
       hasOpenPassword: !!store.settings.openPasswordHash,
       hasWipePassword: !!store.settings.wipePasswordHash,
       taxRates: store.settings.taxRates || { vat: 14, schedule: 8, withholding: 1 },
@@ -150,20 +409,40 @@
       dataRecovered: !!store.settings.dataRecovered,
       corruptBackupKey: store.settings.corruptBackupKey || '',
       persistFailed: !!store.__persistFailed,
+      persistErrorAt: store.__persistErrorAt || '',
+      storageBlocked: !!store.__persistFailed,
+      browserStorage: true,
+      attachmentMaxBytes: (typeof Logic !== 'undefined' &&
+        Logic.ATTACHMENT_MAX_BYTES_BROWSER) || 1536 * 1024,
       actorName: store.settings.actorName || '',
       closedThrough: store.settings.closedThrough || '',
       backupSchedule: store.settings.backupSchedule || { mode: 'off', folder: '' },
+      backupSetupState: store.settings.backupSetupState || '',
       lastBackupAt: store.settings.lastBackupAt || '',
       lastScheduledBackupAt: store.settings.lastScheduledBackupAt || '',
       lastScheduledBackupPath: store.settings.lastScheduledBackupPath || '',
       lastScheduledBackupError: store.settings.lastScheduledBackupError || '',
+      lastExternalBackupAt: store.settings.lastExternalBackupAt || '',
+      lastExternalBackupEncrypted: !!store.settings.lastExternalBackupEncrypted,
+      lastScheduledBackupEncrypted:
+        store.settings.lastScheduledBackupEncrypted === true ? true
+          : store.settings.lastScheduledBackupEncrypted === false ? false : null,
+      lastIntegrityCheck: store.settings.lastIntegrityCheck || null,
       fxRates: store.settings.fxRates || {},
+      fxRatesUpdatedAt: store.settings.fxRatesUpdatedAt || {},
       uiZoom: Logic.normalizeUiZoom(store.settings.uiZoom),
       uiFont: Logic.normalizeUiFont(store.settings.uiFont),
       uiLang: Logic.normalizeUiLang(store.settings.uiLang),
+      uiMode: Logic.normalizeUiMode(store.settings.uiMode),
+      uiModeChosen: store.settings.uiMode != null,
+      uiModeNoticeSeen: Logic.normalizeUiModeNoticeSeen(store.settings.uiModeNoticeSeen),
+      networkUiEnabled: Logic.normalizeNetworkUiEnabled(store.settings.networkUiEnabled),
       deliveryAlertDays: Logic.normalizeDeliveryAlertDays(store.settings.deliveryAlertDays),
       dataSchemaVersion: Number(store.settings.dataSchemaVersion || V26_SCHEMA_VERSION),
-      autoBackupEncrypted: false,
+      autoBackupEncrypted: Logic.backupScheduleOf(store.settings.backupSchedule || {}).encrypt && !!sessionBackupPassword,
+      scheduledBackupEncrypted: Logic.scheduledBackupEncrypted({
+        backupSchedule: store.settings.backupSchedule || {},
+        hasOpenPassword: !!store.settings.openPasswordHash }),
       autoBackupWarning: PLAIN_BACKUP_WARNING,
       lastMigrationError: store.settings.lastMigrationError || '',
       users: sanitizedUsers(),
@@ -186,6 +465,77 @@
         store.settings.openPasswordHash))
       return getStateInternal();
     return filterStateForCurrentUser(getStateInternal());
+  }
+  /* 26.1.1 تكافؤ getStatePage مع الويندوز: صفحة واحدة من جدول
+   * حالة واحد، وهي بالضبط شريحة getState()[table] للمستخدم نفسه
+   * بنفس فلترة الصلاحيات والحجب وقواعد Logic.paginateRows. نسخة
+   * المتصفح حالتها كلها في الذاكرة أصلًا، فالتوفير هنا في حجم
+   * الرد للواجهة لا في القراءة — حد موثق لا ادعاء SQL.
+   * 26.1.2 (ج2/م2): data.query اختياري {search, from, to, action,
+   * entityType} بنفس عقد db.js حرفيًا: بدونه الشريحة القديمة،
+   * وللجداول غير journal/auditLog يُتجاهل. journal = قيود
+   * Logic.accountantJournal على الحالة المفلترة عبر
+   * Logic.filterJournalEntries (بحث normAr كالواجهة، from/to،
+   * الأحدث أولًا) + totals على كل المفلتر؛ مقيد بلا صلاحية
+   * محاسب فارغ بإجمالي صفر حتى لا تُشتق قيود من سندات ظاهرة له.
+   * auditLog = Logic.filterAuditLog نفسها بـq:search. قبل
+   * الدخول فارغة كما db.js. */
+  function getStatePage(data) {
+    data = data || {};
+    var table = String(data.table || '');
+    var allowed = (typeof Logic !== 'undefined' && Logic.STATE_PAGE_TABLES) ||
+      TABLES.concat(['journal']);
+    if (allowed.indexOf(table) < 0)
+      return { ok: false,
+        error: 'جدول الحالة المطلوب مش معروف — اطلب صفحة من جدول حالة معروف' };
+    var query = (typeof Logic !== 'undefined' &&
+        typeof Logic.normalizeStatePageQuery === 'function')
+      ? Logic.normalizeStatePageQuery(data.query) : null;
+    var queryMode = !!query &&
+      (table === 'journal' || table === 'auditLog');
+    if (queryMode && table === 'journal') {
+      var user = currentUser();
+      var authConfigured = ((store.settings.appUsers || []).length ||
+        store.settings.openPasswordHash);
+      if ((!user && authConfigured) ||
+          (user && user.role !== 'admin' &&
+            !userCanLocal(user, 'accountant', 'view')))
+        return Object.assign({ ok: true, table: table, rows: [] },
+          Logic.pageMeta(0, data.page, data.pageSize),
+          { totals: { debit: 0, credit: 0 } });
+      var cacheKey = dataRevision + '|' +
+        (user ? user.id : 'admin') + '|' +
+        (typeof Logic.localDate === 'function' ? Logic.localDate() : '');
+      var derived;
+      if (derivedJournalCache && derivedJournalCache.key === cacheKey) {
+        derived = derivedJournalCache.entries;
+      } else {
+        derived = Logic.accountantJournal(getState());
+        derivedJournalCache = { key: cacheKey, entries: derived };
+      }
+      var filtered = Logic.filterJournalEntries(derived, query);
+      var journalPage = Logic.paginateRows(filtered.rows,
+        data.page, data.pageSize);
+      journalPage.rows = JSON.parse(JSON.stringify(journalPage.rows));
+      return Object.assign({ ok: true, table: table }, journalPage,
+        { totals: filtered.totals });
+    }
+    if (queryMode && table === 'auditLog') {
+      var auditState = getState();
+      var auditRows = Logic.filterAuditLog(
+        Array.isArray(auditState.auditLog) ? auditState.auditLog : [],
+        { from: query.from, to: query.to, action: query.action,
+          entityType: query.entityType, q: query.search });
+      var auditPage = Logic.paginateRows(auditRows,
+        data.page, data.pageSize);
+      auditPage.rows = JSON.parse(JSON.stringify(auditPage.rows));
+      return Object.assign({ ok: true, table: table }, auditPage);
+    }
+    var state = getState();
+    var rows = Array.isArray(state[table]) ? state[table] : [];
+    var page = Logic.paginateRows(rows, data.page, data.pageSize);
+    page.rows = JSON.parse(JSON.stringify(page.rows));
+    return Object.assign({ ok: true, table: table }, page);
   }
   function appUsers() {
     load();
@@ -216,7 +566,8 @@
     if (!id && !(action === 'saveChartAccount' && item.code)) return false;
     var map = { saveVoucher:'transactions', saveTransfer:'transactions',
       saveAccount:'accounts', saveParty:'parties', saveProject:'projects',
-      saveBilling:'billings', saveBoqItem:'boqItems',
+      saveBilling:'billings', billingApprovalStatus:'billings',
+      saveBoqItem:'boqItems',
       saveChangeOrder:'changeOrders', saveCheck:'checks',
       saveAdvance:'advances', saveBudget:'budgets',
       saveGuarantee:'guarantees', saveRecurring:'recurring',
@@ -236,19 +587,32 @@
   }
   function permissionGuard(action, data) {
     data = data || {};
-    if (action === 'getState' || action === 'login' || action === 'logout') return null;
+    /* getStatePage قراءة مفلترة كـgetState كـdb.js: قبل الدخول
+     * فارغة، وللمقيد بحدود صلاحياته — المنع في الصفوف لا الأكشن. */
+    if (action === 'getState' || action === 'getStatePage' ||
+        action === 'login' || action === 'logout') return null;
     const user = currentUser();
     if (!user) {
       if (action === 'setupPasswords' && !appUsers().length &&
-          !getSetting('openPasswordHash')) return null;
+          !store.settings.openPasswordHash) return null;
+      if (action === 'saveSettings' && !appUsers().length &&
+          !store.settings.openPasswordHash) {
+        const keys = Object.keys(data.settings || {});
+        if (keys.length && keys.every(k => ['networkUiEnabled', 'uiLang'].includes(k)))
+          return null;
+      }
+      /* 26.1.4: فحص الاستحقاق قبل الدخول يرد «مؤجلة» فقط؛
+       * لا تنزيل ولا فرض يدوي قبل دخول المدير. */
+      if (action === 'runScheduledBackup') return null; /* الدالة تفرض المدير عند الفرض وتؤجل بأمان */
       return 'لازم تسجل دخول الأول';
     }
     if (user.role === 'admin') return null;
+    if (action === 'retryPersist') return null;
     const exists = actionRecordExists(action, data);
     const op = exists ? 'edit' : 'create';
     if (action === 'saveSettings') {
       const keys = Object.keys(data.settings || {});
-      const personal = ['uiZoom', 'uiFont', 'uiLang'];
+      const personal = ['uiZoom', 'uiFont', 'uiLang', 'uiMode', 'uiModeNoticeSeen', 'networkUiEnabled'];
       if (keys.length && keys.every(k => personal.includes(k))) return null;
       const err = permissionErrorLocal(user, 'settings', 'edit');
       if (err) return err;
@@ -257,6 +621,10 @@
         if (JSON.stringify(data.settings.backupSchedule) !== JSON.stringify(before))
           return 'العملية دي للمدير الرئيسي بس';
       }
+      if (data.settings && data.settings.backupSetupState != null &&
+          String(data.settings.backupSetupState) !==
+            String(store.settings.backupSetupState || ''))
+        return 'العملية دي للمدير الرئيسي بس';
       return null;
     }
     if (action === 'runScheduledBackup') {
@@ -354,12 +722,19 @@
         if (err) return err;
       }
     }
+    if (action === 'billingApprovalStatus') {
+      const existingBilling = data.id
+        ? readTable('billings').find(x => x.id === data.id) : null;
+      data.fromStatus = existingBilling
+        ? Logic.billingApprovalStatusOf(existingBilling) : 'legacy';
+    }
     const req = typeof Logic.actionPermissions === 'function'
       ? Logic.actionPermissions(action, data, exists) : null;
     if (!req) {
       const knownActions = ['saveVoucher', 'saveTransfer', 'cancelVoucher',
         'deleteMovement', 'updateRetentionRelease', 'savePurchaseOrder',
-        'saveAccount', 'saveParty', 'saveProject', 'saveBilling', 'saveBoqItem',
+        'saveAccount', 'saveParty', 'saveProject', 'saveBilling',
+      'billingApprovalStatus', 'saveBoqItem',
         'deleteBoqItem', 'saveChangeOrder', 'deleteChangeOrder',
         'releaseRetention', 'saveMaterial', 'saveStockMove',
         'savePurchaseRequest', 'purchaseRequestStatus', 'saveQuotation',
@@ -372,10 +747,10 @@
         'openPeriod', 'saveOpeningEntry', 'deleteOpeningEntry',
         'saveChartAccount', 'deleteChartAccount', 'saveManualEntry',
         'deleteManualEntry', 'runScheduledBackup', 'wipeAll', 'exportBackup',
-        'exportEncryptedBackup', 'importBackup', 'importParties',
+        'exportEncryptedBackup', 'importBackup', 'importParties', 'runIntegrityCheck', 'checkForUpdates', 'openExternal',
         'importBudgets', 'importChartAccounts', 'recordPrint', 'recordExport',
         'manualBackup', 'seedDemo', 'saveUser', 'deleteUser', 'setupPasswords',
-        'changePasswords', 'chooseBackupFolder'];
+        'changePasswords', 'chooseBackupFolder', 'retryPersist'];
       return knownActions.includes(action) ? null
         : 'العملية دي مش معروفة أو مش مسموحة لصلاحيتك';
     }
@@ -387,15 +762,36 @@
     return null;
   }
   var suppressAudit = false;
-  function audit(action, entityType, entityId, label, details) {
-    if (suppressAudit || typeof Logic === 'undefined') return;
+  function audit(action, entityType, entityId, label, details, extra) {
+    if (suppressAudit || typeof Logic === 'undefined') return null;
     store.auditLog = store.auditLog || [];
-    store.auditLog.push(Logic.makeAuditEntry({
+    var entry = Logic.makeAuditEntry({
       id: uid(), actor: actorName(), action: action,
-      entityType: entityType, entityId: entityId, label: label, details: details
-    }));
-    if (store.auditLog.length > 20000)
-      store.auditLog = store.auditLog.slice(-19000);
+      entityType: entityType, entityId: entityId, label: label, details: details,
+      ...(extra || {})
+    });
+    store.auditLog.push(entry);
+    if (store.auditLog.length > Logic.AUDIT_LOG_LIMIT) {
+      /* تقليم آمن معلن (26.0.6) زي نسخة الويندوز: حد 20,000،
+       * حذف الأقدم حتى ~19,000، وحدث تقليم باقٍ بالعدد والمدى
+       * الزمني فقط بلا تفاصيل من المحذوف. */
+      var excess = store.auditLog.length - Logic.AUDIT_LOG_KEEP;
+      var doomed = store.auditLog.slice(0, excess);
+      store.auditLog = store.auditLog.slice(excess);
+      store.auditLog.push(Logic.makeAuditEntry({
+        id: uid(), actor: 'البرنامج', action: 'audit_prune',
+        entityType: 'auditLog', entityId: null,
+        label: 'تقليم سجل التدقيق عند حد ' +
+          Logic.AUDIT_LOG_LIMIT.toLocaleString('en-US') + ' سجل',
+        details: 'اتحذف أقدم ' + doomed.length + ' سجل عشان السجل ما يكبرش ' +
+          'بلا حد؛ الباقي الأحدث محفوظ، وحدث التقليم ده نفسه باقي في السجل',
+        prunedCount: doomed.length, auditLimit: Logic.AUDIT_LOG_LIMIT,
+        prunedFrom: doomed.length ? String(doomed[0].at || '') : '',
+        prunedTo: doomed.length ? String(doomed[doomed.length - 1].at || '') : ''
+      }));
+      entry._prunedAuditLog = true;
+    }
+    return entry;
   }
   function periodError(date, what) {
     if (typeof Logic === 'undefined') return null;
@@ -415,6 +811,364 @@
   function deleteItemRow(table, id) {
     store[table] = (store[table] || []).filter(function (x) { return x.id !== id; });
   }
+
+  /* ============================================================
+   * v26.0.4: حماية دخول وباسوردات وحدود إدخال (نفس db.js)
+   * - قفل دخول مؤقت متصاعد محفوظ في settings.loginGuard على
+   *   الجهاز بس؛ ما بيتصدرش في النسخة الاحتياطية (getStateInternal
+   *   بيبني settings بقائمة بيضاء) ولا بيترجع من نسخة مستوردة.
+   * - باسوردات جديدة حدها الأدنى 6 ومنع تطابق الفتح والمسح،
+   *   والقديم القصير يفضل شغال للدخول وفك النسخ القديمة.
+   * ============================================================ */
+  function passwordMinLength() {
+    return (typeof Logic !== 'undefined' &&
+      Number(Logic.PASSWORD_MIN_LENGTH)) || 6;
+  }
+  function passwordPolicyErrorLocal(password, label) {
+    if (typeof Logic !== 'undefined' &&
+        typeof Logic.passwordPolicyError === 'function') {
+      var e = Logic.passwordPolicyError(String(password || ''), label);
+      if (!e) return null;
+      return typeof e === 'string' ? e : (e.error || e.message || String(e));
+    }
+    if (String(password || '').length < passwordMinLength())
+      return label + ' لازم يكون ' + passwordMinLength() +
+        ' حروف أو أرقام على الأقل';
+    return null;
+  }
+  function normalizeGuardError(e) {
+    if (!e) return null;
+    if (typeof e === 'string') return e;
+    if (Array.isArray(e)) return e.map(normalizeGuardError).filter(Boolean).join('؛ ') || null;
+    return e.error || e.message || null;
+  }
+  function inputLimitsError(data, existing) {
+    if (typeof Logic !== 'undefined' &&
+        typeof Logic.validateInputLimits === 'function') {
+      try { return normalizeGuardError(Logic.validateInputLimits(data,
+          { existing: existing || null })); }
+      catch (e) { /* fallback محلي تحت */ }
+    }
+    var moneyKey = /amount|balance|contractValue|gross|net|paid|planned|price|total|debit|credit|dailyWage|cover|commission|retention|openingBalance/i;
+    var found = null;
+    (function walk(v, key, depth) {
+      if (found || depth > 8 || v == null) return;
+      if (typeof v === 'string') {
+        if (v.length > 10000)
+          found = 'النص في «' + (key || 'البيان') + '» طويل قوي — اختصره وحاول تاني';
+        return;
+      }
+      if (typeof v === 'number') {
+        if (moneyKey.test(String(key || '')) && Math.abs(v) > 1e12)
+          found = 'المبلغ في «' + key + '» كبير قوي وبرا الحد المنطقي — راجع الرقم والأصفار';
+        return;
+      }
+      if (Array.isArray(v)) { v.forEach(function (x) { walk(x, key, depth + 1); }); return; }
+      if (typeof v === 'object')
+        Object.keys(v).forEach(function (k) { walk(v[k], k, depth + 1); });
+    })(data, '', 0);
+    return found;
+  }
+  function farDateWarnings(data) {
+    if (typeof Logic !== 'undefined' &&
+        typeof Logic.collectDateRangeWarnings === 'function') {
+      try {
+        var today = typeof Logic.localDate === 'function'
+          ? Logic.localDate() : new Date().toISOString().slice(0, 10);
+        var w = Logic.collectDateRangeWarnings(data, today);
+        if (Array.isArray(w))
+          return w.map(function (x) {
+            return typeof x === 'string' ? x : (x.message || x.error || String(x));
+          }).filter(Boolean);
+        return w ? [String(w)] : [];
+      } catch (e) { /* fallback محلي تحت */ }
+    }
+    var out = [];
+    var thisYear = new Date().getFullYear();
+    (function walk(v, key, depth) {
+      if (depth > 8 || v == null) return;
+      if (typeof v === 'string') {
+        if (/date/i.test(String(key || '')) && /^\d{4}-\d{2}-\d{2}/.test(v)) {
+          var y = Number(v.slice(0, 4));
+          if (y < thisYear - 10 || y > thisYear + 10)
+            out.push('التاريخ ' + v.slice(0, 10) + ' بعيد قوي عن النهاردة');
+        }
+        return;
+      }
+      if (Array.isArray(v)) { v.forEach(function (x) { walk(x, key, depth + 1); }); return; }
+      if (typeof v === 'object')
+        Object.keys(v).forEach(function (k) { walk(v[k], k, depth + 1); });
+    })(data, '', 0);
+    return out;
+  }
+  /* نفس قائمة db.js: أكشنز الحفظ التفاعلية بس، لا استيراد نسخة
+   * كاملة ولا seed ولا دخول. سجل موجود قيمه القديمة زي ما هي
+   * ما تمنعش تعديل تاني، وتاريخه القديم اللي ما اتغيرش ما
+   * يطلبش تأكيد كل مرة. */
+  var LIMIT_GUARD_ACTIONS = ['saveVoucher', 'saveTransfer',
+    'cancelVoucher', 'deleteMovement', 'updateRetentionRelease',
+    'savePurchaseOrder', 'saveAccount', 'saveParty', 'saveProject',
+    'saveBilling', 'billingApprovalStatus', 'saveBoqItem',
+    'deleteBoqItem', 'saveChangeOrder',
+    'deleteChangeOrder', 'releaseRetention', 'saveMaterial',
+    'saveStockMove', 'savePurchaseRequest', 'purchaseRequestStatus',
+    'saveQuotation', 'selectQuotation', 'createPurchaseOrder',
+    'cancelPurchaseOrder', 'saveGoodsReceipt', 'saveCheck',
+    'checkStatus', 'saveAdvance', 'saveBudget', 'deleteBudget',
+    'saveGuarantee', 'saveRecurring', 'saveLabor', 'saveCashCount',
+    'archiveItem', 'deleteItem', 'postCheck', 'postLabor',
+    'postRecurring', 'saveOpeningEntry', 'deleteOpeningEntry',
+    'saveChartAccount', 'deleteChartAccount', 'saveManualEntry',
+    'deleteManualEntry', 'importParties', 'importBudgets',
+    'importChartAccounts'];
+  var ACTION_TABLE_LOCAL = {
+    saveVoucher: 'transactions', saveTransfer: 'transactions',
+    cancelVoucher: 'transactions', saveAccount: 'accounts',
+    saveParty: 'parties', saveProject: 'projects',
+    saveBilling: 'billings', billingApprovalStatus: 'billings',
+    saveBoqItem: 'boqItems',
+    deleteBoqItem: 'boqItems', saveChangeOrder: 'changeOrders',
+    deleteChangeOrder: 'changeOrders', saveMaterial: 'materials',
+    saveStockMove: 'stockMoves', savePurchaseRequest: 'purchaseRequests',
+    purchaseRequestStatus: 'purchaseRequests', saveQuotation: 'quotations',
+    selectQuotation: 'quotations', createPurchaseOrder: 'purchaseOrders',
+    cancelPurchaseOrder: 'purchaseOrders',
+    savePurchaseOrder: 'purchaseOrders',
+    saveGoodsReceipt: 'goodsReceipts', saveCheck: 'checks',
+    checkStatus: 'checks', postCheck: 'checks', saveAdvance: 'advances',
+    saveBudget: 'budgets', deleteBudget: 'budgets',
+    saveGuarantee: 'guarantees', saveRecurring: 'recurring',
+    postRecurring: 'recurring', saveLabor: 'labor', postLabor: 'labor',
+    saveCashCount: 'cashCounts', saveOpeningEntry: 'openingEntries',
+    deleteOpeningEntry: 'openingEntries',
+    saveChartAccount: 'chartAccounts',
+    deleteChartAccount: 'chartAccounts',
+    saveManualEntry: 'manualEntries',
+    deleteManualEntry: 'manualEntries',
+    updateRetentionRelease: 'retentionReleases'
+  };
+  function existingRecordForActionLocal(action, data) {
+    var table = ACTION_TABLE_LOCAL[action];
+    if ((action === 'archiveItem' || action === 'deleteItem') && data.table)
+      table = data.table;
+    if (!table || !Array.isArray(store[table])) return null;
+    var item = data.item || data.tx || {};
+    var id = item.id || data.id;
+    if (id) {
+      var found = store[table].find(function (x) { return x && x.id === id; });
+      if (found) return found;
+    }
+    if ((action === 'saveChartAccount' && item.code) ||
+        (action === 'deleteChartAccount' && data.code)) {
+      var code = String(item.code || data.code).trim();
+      return store.chartAccounts.find(function (x) {
+        return String(x.code) === code; }) || null;
+    }
+    return null;
+  }
+  function stripUnchangedDatesLocal(value, existing) {
+    if (!value || typeof value !== 'object' || !existing ||
+        typeof existing !== 'object') return;
+    if (Array.isArray(value)) {
+      value.forEach(function (el, i) {
+        if (!el || typeof el !== 'object') return;
+        var match = Array.isArray(existing)
+          ? (el.id ? existing.find(function (x) { return x && x.id === el.id; })
+              : existing[i])
+          : null;
+        stripUnchangedDatesLocal(el, match);
+      });
+      return;
+    }
+    Object.keys(value).forEach(function (key) {
+      var v = value[key];
+      if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v) &&
+          existing[key] === v) { delete value[key]; return; }
+      if (v && typeof v === 'object')
+        stripUnchangedDatesLocal(v, existing[key]);
+    });
+  }
+  function guardSaveInput(action, data) {
+    data = data || {};
+    if (LIMIT_GUARD_ACTIONS.indexOf(action) < 0) return null;
+    var cleaned = cloneJson(data);
+    Object.keys(cleaned).forEach(function (key) {
+      if (key === 'dataBase64' || key === 'json' ||
+          key === 'clientSubmissionId' || key === 'confirmDuplicate' ||
+          /password/i.test(key))
+        delete cleaned[key];
+    });
+    if (cleaned.item && typeof cleaned.item === 'object') {
+      delete cleaned.item.dataBase64;
+      delete cleaned.item.confirmFarDates;
+      delete cleaned.item.confirmDuplicate;
+    }
+    if (cleaned.tx && typeof cleaned.tx === 'object') {
+      delete cleaned.tx.confirmFarDates;
+      delete cleaned.tx.confirmDuplicate;
+    }
+    var existing = existingRecordForActionLocal(action, data);
+    var limitTarget = cleaned.item || cleaned.tx || cleaned;
+    var topLevel = Object.assign({}, cleaned);
+    delete topLevel.item; delete topLevel.tx;
+    var err = inputLimitsError(limitTarget, existing) ||
+      inputLimitsError(topLevel, null);
+    if (err) return { ok: false, error: err };
+    if (data.confirmFarDates === true ||
+        (data.tx && data.tx.confirmFarDates === true)) return null;
+    if (existing) stripUnchangedDatesLocal(limitTarget, existing);
+    var warnings = farDateWarnings(cleaned);
+    if (!warnings.length) return null;
+    return { ok: false, requiresConfirmation: true,
+      confirmationType: 'farDates', warnings: warnings,
+      error: 'تنبيه تاريخ بعيد: ' + warnings.join('؛ ') +
+        ' — لو التاريخ مقصود أكّد الحفظ' };
+  }
+  function loginGuardEntry(userId) {
+    if (!store.settings.loginGuard ||
+        typeof store.settings.loginGuard !== 'object')
+      store.settings.loginGuard = {};
+    var e = store.settings.loginGuard[userId];
+    if (!e || typeof e !== 'object')
+      e = store.settings.loginGuard[userId] = { failures: 0, lockedUntil: 0 };
+    return e;
+  }
+  function loginLockedResult(userId, label) {
+    var e = loginGuardEntry(userId);
+    var remain = Math.ceil(((Number(e.lockedUntil) || 0) - Date.now()) / 1000);
+    if (remain <= 0) return null;
+    return { ok: false, retryAfterSeconds: remain,
+      error: 'محاولات غلط كتير على ' + (label || 'الحساب ده') +
+        ' — استنى ' + remain +
+        ' ثانية وجرّب تاني (القفل مؤقت ومش نهائي)' };
+  }
+  function loginFailureResult(wrongMsg, delay) {
+    return delay > 0
+      ? { ok: false, retryAfterSeconds: delay,
+          error: wrongMsg + ' — محاولات غلط كتير، استنى ' + delay +
+            ' ثانية وجرّب تاني (القفل مؤقت ومش نهائي)' }
+      : { ok: false, error: wrongMsg };
+  }
+  function recordLoginFailure(userId, label) {
+    var e = loginGuardEntry(userId);
+    e.failures = (Number(e.failures) || 0) + 1;
+    e.lastFailureAt = new Date().toISOString();
+    var delay = 0;
+    if (typeof Logic !== 'undefined' &&
+        typeof Logic.loginLockDelaySeconds === 'function') {
+      try { delay = Number(Logic.loginLockDelaySeconds(e.failures)) || 0; }
+      catch (err) { delay = 0; }
+    } else if (e.failures >= 5) {
+      delay = Math.min(900, 30 * Math.pow(2, e.failures - 5));
+    }
+    if (delay > 0) e.lockedUntil = Date.now() + delay * 1000;
+    var guardKeys = Object.keys(store.settings.loginGuard);
+    if (guardKeys.length > 200) {
+      guardKeys.sort(function (a, b) {
+        return String((store.settings.loginGuard[a] || {}).lastFailureAt || '')
+          .localeCompare(
+            String((store.settings.loginGuard[b] || {}).lastFailureAt || ''));
+      });
+      guardKeys.slice(0, guardKeys.length - 200).forEach(function (k) {
+        delete store.settings.loginGuard[k];
+      });
+    }
+    audit(delay > 0 ? 'login_locked' : 'login_failed', 'settings',
+      String(userId).indexOf('user:') === 0 ? String(userId).slice(5) : null,
+      (delay > 0 ? 'قفل مؤقت بعد محاولات دخول غلط: '
+        : 'محاولة دخول غلط: ') + label,
+      'محاولة رقم ' + e.failures +
+      (delay > 0 ? ' — قفل مؤقت ' + delay + ' ثانية' : ''));
+    persist();
+    return delay;
+  }
+  function clearLoginGuard(userId) {
+    if (store.settings.loginGuard) delete store.settings.loginGuard[userId];
+  }
+  /* تحقق باسورد محمي بنفس القفل لسياقات غير الدخول (فترة/مسح/
+   * تغيير باسورد) — نفس db.js. يرجع رسالة خطأ أو null لو سليم. */
+  function guardedPasswordError(key, label, password, storedHash, wrongMsg) {
+    var locked = loginLockedResult(key, label);
+    if (locked) return Promise.resolve(locked.error);
+    if (!storedHash) return Promise.resolve(null);
+    return verifyPassword(password || '', storedHash).then(function (ok) {
+      if (ok) { clearLoginGuard(key); persist(); return null; }
+      var delay = recordLoginFailure(key, label);
+      return delay > 0
+        ? (wrongMsg || 'الباسورد غلط') +
+          ' — محاولات غلط كتير، استنى ' + delay +
+          ' ثانية وجرّب تاني (القفل مؤقت ومش نهائي)'
+        : (wrongMsg || 'الباسورد غلط');
+    });
+  }
+  /* إصلاح أساس مدفوع المستخلص: paid القديم اللي مش متغطي بسندات
+   * يتحول لbaseline ثابت بدل ما يضيع، واللي متغطي بسندات يفضل
+   * baseline صفر عشان ما يتحسبش مرتين. */
+  function repairPaidBaselinesInState(state) {
+    var warnings = [];
+    if (!state || !Array.isArray(state.billings)) return warnings;
+    if (typeof Logic !== 'undefined' &&
+        typeof Logic.repairBillingPaidBaselines === 'function') {
+      try {
+        var w = Logic.repairBillingPaidBaselines(state);
+        if (Array.isArray(w)) warnings = w.map(String);
+      } catch (e) { /* fallback محلي تحت لو المنطق المشترك وقع */ }
+    }
+    if (!warnings.length) {
+      (state.billings || []).forEach(function (b) {
+        if (!b || typeof b !== 'object') return;
+        var paid = Number(b.paid);
+        if (!Number.isFinite(paid) || paid <= 0) return;
+        var current = billingPaidTotal(state, b);
+        if (paid > current + 0.005) {
+          var base = moneyOf(billingBaselineOf(b) + (paid - current));
+          b.legacyPaidBaseline = base;
+          b.paidBaseline = base;
+          warnings.push('اتصحح مدفوع المستخلص «' + (b.number || b.id || '') +
+            '»: المدفوع القديم ' + paid +
+            ' بقى أساس ثابت (baseline) عشان ما يضيعش');
+        }
+      });
+    }
+    (state.billings || []).forEach(function (b) {
+      if (!b || typeof b !== 'object') return;
+      b.paidBaseline = billingBaselineOf(b);
+      b.legacyPaidBaseline = b.paidBaseline;
+      b.paid = billingPaidTotal(state, b);
+    });
+    return warnings;
+  }
+  function repairPaidBaselinesOnce() {
+    if (!store || !store.settings ||
+        store.settings.paidBaselineRepairV2604) return [];
+    var warnings = repairPaidBaselinesInState({
+      settings: store.settings, billings: store.billings,
+      transactions: store.transactions, advances: store.advances });
+    store.settings.paidBaselineRepairV2604 = true;
+    if (warnings.length)
+      audit('update', 'data', null,
+        'تصحيح مدفوع مستخلصات قديمة (26.0.4)', warnings.join('؛ '));
+    persist();
+    return warnings;
+  }
+  function syncBillingPaidFields(ids) {
+    var seen = {};
+    (ids || []).forEach(function (id) {
+      if (!id || seen[id]) return;
+      seen[id] = true;
+      var b = (store.billings || []).find(function (x) { return x.id === id; });
+      if (!b) return;
+      b.paidBaseline = billingBaselineOf(b);
+      b.legacyPaidBaseline = b.paidBaseline;
+      b.paid = billingPaidTotal(getStateInternal(), b);
+    });
+  }
+  function monthEndBeforeLocal(closedThrough, months) {
+    var p = String(closedThrough).split('-').map(Number);
+    var d = new Date(Date.UTC(p[0], p[1] - 1 - months + 1, 0));
+    return d.toISOString().slice(0, 10);
+  }
+
 /* ============================================================
  * v26: أمان الأرقام والصلاحيات والمرفقات والترحيل الآمن
  * - السلف الجديدة تحرك نقدية فعلًا (cashPosted) وتسوياتها مصفوفة
@@ -424,7 +1178,7 @@
  * - الحالة الراجعة للمستخدم المقيد مفلترة في طبقة الحفظ نفسها،
  *   والحسابات الداخلية تستخدم الحالة الخام حتى لا تفسد الأرقام.
  * ============================================================ */
-const V26_SCHEMA_VERSION = 26;
+const V26_SCHEMA_VERSION = Logic.SCHEMA_VERSION;
 const PLAIN_BACKUP_WARNING =
   'تحذير: النسخة الاحتياطية دي غير مشفرة وفيها كل بيانات الشركة — احفظها في مكان آمن أو اعمل نسخة مشفرة بباسورد من الإعدادات';
 const ATTACHMENT_ENTITY_TABLE = {
@@ -595,8 +1349,13 @@ function syncAdvanceSettled(adv) {
  * لا ينشئ سندات ولا يخصم نقدية رجعيًا: القديم legacy/cashPosted=false،
  * وتسويته القديمة تتحول لصف expense/legacy بنفس المبلغ والتاريخ. */
 function migrateStateV26(state) {
-  if (!state || typeof state !== 'object') return { changed: false, state };
+  if (!state || typeof state !== 'object')
+    return { changed: false, state, warnings: [] };
   let changed = false;
+  /* v26.0.4: إصلاح paid قبل حلقة المستخلصات، عشان المدفوع القديم
+   * اللي baseline بتاعه صفر ومفيش سندات تغطيه ما يتصفرش. */
+  const repairWarnings = repairPaidBaselinesInState(state);
+  if (repairWarnings.length) changed = true;
   const mark = (before, after) => {
     if (JSON.stringify(before) !== JSON.stringify(after)) changed = true;
   };
@@ -688,7 +1447,7 @@ function migrateStateV26(state) {
      * مرحّلة أصلًا؛ الوسم يُحفظ مع أي تحويل فعلي أو أول حفظ لاحق. */
     state.settings.dataSchemaVersion = V26_SCHEMA_VERSION;
   }
-  return { changed, state };
+  return { changed, state, warnings: repairWarnings };
 }
 function attachmentEntityExists(state, att) {
   const table = att && ATTACHMENT_ENTITY_TABLE[att.entityType];
@@ -696,16 +1455,23 @@ function attachmentEntityExists(state, att) {
 }
 function sanitizeSettingsForUser(settings, user) {
   const s = Object.assign({}, settings || {});
-  s.autoBackupEncrypted = false;
+  s.autoBackupEncrypted = Logic.backupScheduleOf(s.backupSchedule || {}).encrypt && !!sessionBackupPassword;
+  /* م6: boolean حالة التشفير فقط للمحدود، بلا أي تفاصيل جدولة */
+  s.scheduledBackupEncrypted = Logic.scheduledBackupEncrypted(s);
   s.autoBackupWarning = PLAIN_BACKUP_WARNING;
   if (!user) {
+    s.scheduledBackupEncrypted = false;
     /* شاشة الدخول تحتاج أسماء المستخدمين فقط، لا صلاحياتهم ولا النسخ. */
     s.users = (s.users || []).map(u => ({ id: u.id, name: u.name,
       username: u.username || u.name, active: u.active !== false }));
     s.currentUser = null;
     s.backupSchedule = { mode: 'off', folder: '', keep: 0 };
+    s.backupSetupState = '';
     s.lastBackupAt = ''; s.lastScheduledBackupAt = '';
     s.lastScheduledBackupPath = ''; s.lastScheduledBackupError = '';
+    s.lastExternalBackupAt = ''; s.lastExternalBackupEncrypted = false;
+    s.lastScheduledBackupEncrypted = null; s.lastIntegrityCheck = null;
+    s.fxRates = {}; s.fxRatesUpdatedAt = {};
     s.lastMigrationError = '';
     s.actorName = '';
     return s;
@@ -715,8 +1481,11 @@ function sanitizeSettingsForUser(settings, user) {
   if (!canSettings) {
     s.users = (s.users || []).filter(u => u.id === user.id);
     s.backupSchedule = { mode: 'off', folder: '', keep: 0 };
+    s.backupSetupState = '';
     s.lastBackupAt = ''; s.lastScheduledBackupAt = '';
     s.lastScheduledBackupPath = ''; s.lastScheduledBackupError = '';
+    s.lastExternalBackupAt = ''; s.lastExternalBackupEncrypted = false;
+    s.lastScheduledBackupEncrypted = null;
     s.lastMigrationError = '';
     s.hasWipePassword = false;
     s.actorName = user.name || '';
@@ -724,8 +1493,10 @@ function sanitizeSettingsForUser(settings, user) {
   if (!userCanLocal(user, 'accountant', 'view') &&
       !userCanLocal(user, 'reports', 'view') && !canSettings) {
     s.taxRates = { vat: 14, schedule: 8, withholding: 1 };
-    s.fxRates = {};
+    s.fxRates = {}; s.fxRatesUpdatedAt = {};
   }
+  s.lastIntegrityCheck = s.lastIntegrityCheck
+    ? Logic.integrityStatusForUser(s.lastIntegrityCheck, false) : null;
   return s;
 }
 function filterStateForCurrentUser(rawState) {
@@ -1148,48 +1919,48 @@ function sanitizeImportedAttachments(state) {
   const warnings = [];
   if (!Array.isArray(state.attachments)) { state.attachments = []; return warnings; }
   const seen = new Set();
-  const kept = [];
-  let orphans = 0;
+  const cleaned = [];
   for (const raw of state.attachments) {
-    if (!raw || typeof raw !== 'object') { orphans++; continue; }
+    if (!raw || typeof raw !== 'object') { warnings.push('مرفق تالف اتشال من النسخة'); continue; }
     const att = Object.assign({}, raw);
-    if (!attachmentEntityExists(state, att)) { orphans++; continue; }
-    if (!att.id || typeof att.id !== 'string' || seen.has(att.id) ||
-        /[/\\]/.test(att.id)) {
+    if (!attachmentEntityExists(state, att)) {
+      warnings.push('مرفق يتيم «' + (att.name || att.id || '') + '» اتستبعد عشان سجله مش موجود في النسخة');
+      continue;
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(String(att.id || '')) ||
+        String(att.id).includes('..') || seen.has(att.id)) {
+      att.originalId = att.id || null;
       att.id = uid();
-      warnings.push('مرفق كان معرفه غير آمن أو مكرر واتغيّر معرفه عند الاسترجاع');
+      warnings.push('رقم مرفق غير آمن أو مكرر اتبدل برقم جديد قبل الاسترجاع');
     }
     seen.add(att.id);
-    const ext = Logic.ATTACHMENT_MIMES[att.mime];
-    if (!ext) {
-      att.mime = 'application/octet-stream';
-      warnings.push('مرفق نوعه مش معروف واتحفظ كملف عام');
-    }
+    att.mime = String(att.mime || '').toLowerCase();
+    const ext = Logic.ATTACHMENT_MIMES && Logic.ATTACHMENT_MIMES[att.mime];
     if (att.dataBase64) {
-      const data = String(att.dataBase64).replace(/\s/g, '');
-      const valid = /^[A-Za-z0-9+/]+={0,2}$/.test(data) && data.length % 4 === 0;
-      const approxBytes = Math.floor(data.length * 3 / 4);
-      if (!valid || approxBytes > (Logic.ATTACHMENT_MAX_BYTES_BROWSER ||
+      const b64 = String(att.dataBase64).replace(/\s/g, '');
+      const validB64 = /^[A-Za-z0-9+/]+={0,2}$/.test(b64) && b64.length % 4 === 0;
+      const padding = validB64 ? (b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0) : 0;
+      const size = validB64 ? Math.floor(b64.length * 3 / 4) - padding : 0;
+      if (!ext || !validB64 || !size || size > (Logic.ATTACHMENT_MAX_BYTES_BROWSER ||
           Logic.ATTACHMENT_MAX_BYTES)) {
         delete att.dataBase64;
         att.missing = true;
-        warnings.push('مرفق بياناته تالفة أو أكبر من الحد واتحفظت بياناته من غير الملف');
+        att.storedName = null;
+        warnings.push('ملف مرفق «' + (att.name || '') + '» غير صالح أو أكبر من الحد — اتحفظت بياناته بس من غير الملف');
       } else {
-        att.dataBase64 = data;
-        att.size = approxBytes;
+        att.dataBase64 = b64;
+        att.size = size;
+        att.storedName = att.id + '.' + ext;
         delete att.missing;
       }
-    } else att.missing = true;
-    const base = String(att.storedName || '').split(/[\/]/).pop();
-    att.storedName = att.dataBase64
-      ? att.id + '.' + (Logic.ATTACHMENT_MIMES[att.mime] || 'bin')
-      : (base && !/[\/]/.test(base) ? base : null);
+    } else {
+      att.missing = true;
+      att.storedName = ext ? att.id + '.' + ext : null;
+    }
     delete att.orphaned;
-    kept.push(att);
+    cleaned.push(att);
   }
-  if (orphans) warnings.push('اتستبعد ' + orphans +
-    ' مرفق يتيم سجله الأصلي مش موجود في النسخة');
-  state.attachments = kept;
+  state.attachments = cleaned;
   return warnings;
 }
 function syncSourceAfterCancel(tx) {
@@ -1273,6 +2044,8 @@ function syncSourceAfterCancel(tx) {
         return { ok: false, error: 'ده سند ترحيل من مصدره — ما يتعدلش مباشرة عشان حالة مصدره ما تختلفش عنه. عدّل المصدر، أو إلغِ السند وهتتزامن حالة المصدر' };
       delete tx.sourceRef;
     } else if (existing && existing.sourceRef) tx.sourceRef = existing.sourceRef;
+    if (existing && tx.kind !== existing.kind)
+      return { ok: false, error: 'نوع السند ما يتغيرش بعد تسجيله — إلغِ السند واعمل سند جديد بالنوع الصح' };
     if (existing) {
       tx.kind = existing.kind;
       tx.voucherNo = existing.voucherNo;
@@ -1289,6 +2062,7 @@ function syncSourceAfterCancel(tx) {
           }).join(' و') + ' بالسالب. لو ده سحب على المكشوف مقصود، أكّد الحفظ' };
     }
     delete tx.confirmOverdraft;
+    delete tx.confirmFarDates;
     var perr = periodError(tx.date, existing ? 'تعديل سند' : 'تسجيل سند') ||
       (existing ? periodError(existing.date, 'تعديل سند') : null);
     if (perr) return { ok: false, error: perr };
@@ -1297,21 +2071,33 @@ function syncSourceAfterCancel(tx) {
         return x.id !== tx.id && x.voucherNo === tx.voucherNo; }))
       tx.voucherNo = nextVoucherNo(tx.kind);
     tx.cancelled = false;
+    var beforeTx = existing ? cloneJson(existing) : null;
+    var beforeJournal = existing ? cloneJson(store.journal.filter(function (e) { return e.txId === tx.id && e.type !== 'reversal'; })) : [];
     var entry = Logic.buildJournal(getStateInternal(), tx);
     if (!Logic.journalBalanced(entry))
       return { ok: false, error: 'القيد المحاسبي غير متوازن — ما اتحفظش حاجة' };
     entry.txId = tx.id;
     entry.id = uid();
     saveItem('transactions', tx);
+    syncBillingPaidFields(
+      ((existing && existing.allocations) || []).concat(tx.allocations || [])
+        .map(function (a) { return a && a.billingId; }));
     store.journal = store.journal.filter(function (e) {
       return !(e.txId === tx.id && e.type !== 'reversal');
     });
     store.journal.push(entry);
-    if (!opts.skipAudit)
+    if (!opts.skipAudit) {
+      var changeSummary = existing
+        ? Logic.voucherChangeSummary(getStateInternal(), beforeTx, tx) : '';
       audit(existing ? 'update' : 'create', 'transaction', tx.id,
         'سند ' + (tx.voucherNo || '') + ' — ' +
           Logic.fmt(Logic.txEgpTotal(getStateInternal(), tx)) + ' جنيه',
-        (tx.description || '') + ' بتاريخ ' + tx.date);
+        (tx.description || '') + ' بتاريخ ' + tx.date +
+          (changeSummary ? ' — التعديل: ' + changeSummary : ''),
+        existing ? { changeSummary: changeSummary, before: beforeTx,
+          after: cloneJson(tx), beforeJournal: beforeJournal,
+          afterJournal: [cloneJson(entry)] } : null);
+    }
     persist();
     return { ok: true, state: getState() };
   }
@@ -1352,6 +2138,8 @@ function syncSourceAfterCancel(tx) {
     tx.cancelledBy = actorName();
     saveItem('transactions', tx);
     syncSourceAfterCancel(tx);
+    syncBillingPaidFields((tx.allocations || [])
+      .map(function (a) { return a && a.billingId; }));
     audit('cancel', 'transaction', tx.id,
       'سند ' + (tx.voucherNo || '') + ' — ' +
         Logic.fmt(Logic.txEgpTotal(getStateInternal(), tx)) + ' جنيه',
@@ -1367,14 +2155,12 @@ function syncSourceAfterCancel(tx) {
     var item = store[table].find(function (x) { return x.id === id; });
     if (!item) return { ok: false, error: 'السجل مش موجود' };
     if (table === 'billings') {
-      var archPerr = periodError(item.date, archived ? 'أرشفة مستخلص' : 'استعادة مستخلص');
+      var archPerr = periodError(item.date, archived ? 'أرشفة مستخلص' : 'فك أرشفة مستخلص');
       if (archPerr) return { ok: false, error: archPerr };
       if (archived && item.status !== 'rejected') {
         var archState = getStateInternal();
         var archRem = Logic.billingRemaining(archState, item);
-        var archRet = Logic.retentionSummary(archState, {}).rows
-          .filter(function (r) { return r.billingId === item.id; })
-          .reduce(function (sum, r) { return sum + r.remaining; }, 0);
+        var archRet = Logic.retentionRemainingForBilling(archState, item);
         if (archRem > 0.005 || archRet > 0.005)
           return { ok: false, error: 'المستخلص ده لسه مفتوح: متبقي ' +
             Logic.fmt(archRem) + ' جنيه واحتجاز باقي ' + Logic.fmt(archRet) +
@@ -1737,6 +2523,7 @@ function syncSourceAfterCancel(tx) {
     const prepared = Logic.validatePurchaseRequest(getStateInternal(), item);
     if (prepared.error) return { ok: false, error: prepared.error };
     const doc = prepared.item;
+    doc.status = existing ? existing.status : 'draft';
     if (!doc.id) doc.id = uid();
     if (!doc.number) doc.number = Logic.nextDocNo(getStateInternal(), 'purchaseRequests', 'طلب شراء');
     saveItem('purchaseRequests', doc);
@@ -2131,7 +2918,9 @@ function syncSourceAfterCancel(tx) {
     meta.storedName = meta.id + '.' + (Logic.ATTACHMENT_MIMES[meta.mime] || 'bin');
     /* حد المتصفح أصغر لأن المرفق بيتحفظ في التخزين المحلي نفسه */
     var err = Logic.validateAttachmentMeta(meta, Logic.ATTACHMENT_MAX_BYTES_BROWSER);
-    if (err) return { ok: false, error: err + ' (حد نسخة المتصفح أصغر من نسخة الويندوز)' };
+    if (err) return { ok: false, error: err +
+      (err.indexOf('أكبر من الحد') >= 0
+        ? ' (حد نسخة المتصفح أصغر من نسخة الويندوز)' : '') };
     if (!b64) return { ok: false, error: 'الملف وصل فاضي — جرّب ترفعه تاني' };
     saveItem('attachments', meta);
     audit('attachment_add', 'attachment', meta.id, 'مرفق «' + meta.name + '»',
@@ -2166,34 +2955,77 @@ function syncSourceAfterCancel(tx) {
     if (!stored) return Promise.resolve(true);
     return verifyPassword(password || '', stored);
   }
+  function periodPasswordError(password, wrongMsg) {
+    return guardedPasswordError('period-open', 'باسورد الفتح (الفترة)',
+      password, store.settings.openPasswordHash, wrongMsg);
+  }
   function closePeriod(data) {
     data = data || {};
     if (!Logic.isDateStr(String(data.date || '')))
       return Promise.resolve({ ok: false, error: 'اختار تاريخ إقفال صحيح' });
-    return verifyOpenPasswordIfSet(data.password).then(function (ok) {
-      if (!ok) return { ok: false, error: 'باسورد الفتح غلط — الفترة ما اتقفلتش' };
+    return periodPasswordError(data.password,
+        'باسورد الفتح غلط — الفترة ما اتقفلتش').then(function (pwErr) {
+      if (pwErr) return { ok: false, error: pwErr };
       var prev = store.settings.closedThrough || '';
       if (prev && data.date < prev)
         return { ok: false, error: 'الفترة مقفلة أصلًا لحد ' + prev +
-          ' — ما ينفعش ترجع بتاريخ الإقفال لورا. افتح الفترة الأول بباسورد الفتح لو لازم' };
+          ' — الإقفال ما يرجعش لورا. افتح الفترة الأول بباسورد الفتح لو لازم' };
       store.settings.closedThrough = data.date;
       audit('period_close', 'period', null, 'إقفال الفترة لحد ' + data.date,
         prev ? 'كان مقفل لحد ' + prev : '');
       persist();
-      return { ok: true, state: getState() };
+      return { ok: true, state: getState(), closedThrough: data.date,
+        previousClosedThrough: prev };
     });
   }
   function openPeriod(data) {
     data = data || {};
-    return verifyOpenPasswordIfSet(data.password).then(function (ok) {
-      if (!ok) return { ok: false, error: 'باسورد الفتح غلط — الفترة لسه مقفلة' };
+    return periodPasswordError(data.password,
+        'باسورد الفتح غلط — الفترة لسه مقفلة').then(function (pwErr) {
+      if (pwErr) return { ok: false, error: pwErr };
       var prev = store.settings.closedThrough || '';
       if (!prev) return { ok: false, error: 'مفيش فترة مقفلة أصلًا' };
-      store.settings.closedThrough = '';
+      var next = '';
+      var mode = 'all';
+      var detail = 'فتح كامل';
+      var target = data.openThrough || data.newClosedThrough ||
+        data.closedThrough || '';
+      if (data.openFrom) {
+        if (!Logic.isDateStr(String(data.openFrom)))
+          return { ok: false, error: 'اختار تاريخ بداية فتح صحيح' };
+        var d = new Date(String(data.openFrom) + 'T00:00:00Z');
+        d.setUTCDate(d.getUTCDate() - 1);
+        next = d.toISOString().slice(0, 10);
+        mode = 'openFrom';
+        detail = 'فتح من ' + data.openFrom;
+        if (next >= prev)
+          return { ok: false, error: 'تاريخ بداية الفتح لازم يكون جوه الفترة المقفلة لحد ' + prev + ' أو قبلها — اختار تاريخ أقدم' };
+      } else if (target) {
+        if (!Logic.isDateStr(String(target)))
+          return { ok: false, error: 'اختار تاريخ صحيح يفضل الإقفال لحد عنده' };
+        if (String(target) >= prev)
+          return { ok: false, error: 'الإقفال مقفل أصلًا لحد ' + prev + ' — اختار تاريخ أقدم منه عشان تفتح اللي بعده بس، أو افتح الكل' };
+        next = String(target);
+        mode = 'openThrough';
+        detail = 'الإقفال رجع لحد ' + next + ' واللي بعده اتفتح';
+      } else if (data.months !== undefined && data.months !== null &&
+          data.months !== '') {
+        var months = Number(data.months);
+        if (!Number.isInteger(months) || months < 1 || months > 120)
+          return { ok: false, error: 'عدد الشهور المطلوب فتحها لازم يكون من 1 ل120' };
+        next = monthEndBeforeLocal(prev, months);
+        mode = 'months';
+        detail = 'فتح آخر ' + months +
+          (months === 1 ? ' شهر مقفل' : ' شهور مقفلة');
+      }
+      store.settings.closedThrough = next;
       audit('period_open', 'period', null,
-        'فتح الفترة اللي كانت مقفلة لحد ' + prev, '');
+        'فتح الفترة اللي كانت مقفلة لحد ' + prev,
+        detail + (next ? ' — الإقفال بقى لحد ' + next
+          : ' — مفيش إقفال دلوقتي'));
       persist();
-      return { ok: true, state: getState() };
+      return { ok: true, state: getState(), closedThrough: next,
+        previousClosedThrough: prev, mode: mode };
     });
   }
   function saveOpeningEntry(item) {
@@ -2338,9 +3170,17 @@ function syncSourceAfterCancel(tx) {
           base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
       });
   }
-  function encryptBackupJson(plainJson, password) {
-    if (!password || String(password).length < 4)
-      return Promise.resolve({ ok: false, error: 'باسورد النسخة المشفرة لازم يكون 4 حروف أو أرقام على الأقل — وخليه في مكان آمن، من غيره النسخة ما تتفتحش' });
+  function encryptBackupJson(plainJson, password, allowLegacyPassword) {
+    /* باسورد تشفير جديد حده 6؛ نسخة الأمان الداخلية بباسورد مسح/
+     * استيراد قديم قصير تفضل شغالة (allowLegacyPassword) عشان
+     * المسح والاسترجاع ما يتعطلوش على باسوردات قبل 26.0.4. */
+    var pwErr = allowLegacyPassword
+      ? (!password || String(password).length < 4
+          ? 'باسورد النسخة المشفرة قصير قوي' : null)
+      : passwordPolicyErrorLocal(password, 'باسورد النسخة المشفرة');
+    if (pwErr)
+      return Promise.resolve({ ok: false,
+        error: pwErr + ' — وخليه في مكان آمن، من غيره النسخة ما تتفتحش' });
     var salt = crypto.getRandomValues(new Uint8Array(16));
     var iv = crypto.getRandomValues(new Uint8Array(12));
     return deriveBackupKey(password, salt).then(function (key) {
@@ -2380,12 +3220,43 @@ function syncSourceAfterCancel(tx) {
     var force = !!(opts.force || forceOrOpts === true);
     var user = currentUser();
     if (force && (!user || user.role !== 'admin'))
-      return { ok: false, error: 'العملية دي للمدير الرئيسي بس' };
+      return { ok: false, due: true, deferred: true,
+        deferredReason: 'waiting-admin-login',
+        error: 'العملية دي للمدير الرئيسي بس', state: getState() };
+    if (opts.password) {
+      var schedPwErr = passwordPolicyErrorLocal(opts.password,
+        'باسورد النسخة المشفرة');
+      if (schedPwErr) return { ok: false, error: schedPwErr };
+    }
     var settings = getStateInternal().settings;
+    var sched = Logic.backupScheduleOf(settings);
+    if (!force && sched.mode === 'off')
+      return { ok: true, due: false, state: getState() };
     if (!force && !Logic.scheduledBackupDue(settings, Logic.localDate()))
       return { ok: true, due: false, state: getState() };
-    if (!user || user.role !== 'admin')
-      return { ok: true, due: true, skipped: true, state: getState() };
+    var hasOpenPassword = !!store.settings.openPasswordHash;
+    /* 26.1.5: بلا باسورد فتح أصلًا لا تتأجل المجدولة للأبد؛
+     * تنزّل غير مشفرة مع تحذير ثابت يطلب تعيين باسورد. وبوجود
+     * باسورد يبقى التشفير المفعّل منتظرًا دخول المدير. */
+    var plainBecauseNoPassword = sched.encrypt && !hasOpenPassword &&
+      !opts.password;
+    var noPasswordWarning = 'النسخة المجدولة اتنزّلت غير مشفرة لأن باسورد فتح المدير مش متعيّن أصلًا — عيّن باسورد فتح من الإعدادات عشان النسخ الجاية تتشفر';
+    if ((!user || user.role !== 'admin') && !plainBecauseNoPassword)
+      return { ok: true, due: true, skipped: true, deferred: true,
+        deferredReason: 'waiting-admin-login', state: getState() };
+    if (sched.encrypt && hasOpenPassword && !opts.password &&
+        !sessionBackupPassword) {
+      var deferMsg = 'النسخة المجدولة مستحقة لكنها مؤجلة: التشفير مفعّل وباسورد فتح المدير مش متاح في الجلسة دي. سجّل دخولك بباسورد المدير أو عيّنه من الإعدادات، ومش هتتنزّل نسخة غير مشفرة بدلها';
+      store.settings.lastScheduledBackupError = deferMsg;
+      persist();
+      return force
+        ? { ok: false, due: true, deferred: true,
+            deferredReason: 'waiting-encryption-password',
+            error: deferMsg, state: getState() }
+        : { ok: true, due: true, deferred: true,
+            deferredReason: 'waiting-encryption-password',
+            warning: deferMsg, state: getState() };
+    }
     var finish = function (done) {
       if (!done || !done.ok) {
         store.settings.lastScheduledBackupError =
@@ -2397,43 +3268,70 @@ function syncSourceAfterCancel(tx) {
       store.settings.lastScheduledBackupAt = store.settings.lastBackupAt;
       store.settings.lastScheduledBackupPath = 'ملف متنزّل في مجلد التنزيلات';
       store.settings.lastScheduledBackupError = '';
-      audit('backup', 'backup', null, 'نسخة احتياطية مجدولة (تنزيل ملف)',
-        done.encrypted ? 'مشفرة بباسورد' : PLAIN_BACKUP_WARNING);
+      store.settings.lastExternalBackupAt = store.settings.lastBackupAt;
+      store.settings.lastExternalBackupEncrypted = !!done.encrypted;
+      store.settings.lastScheduledBackupEncrypted = !!done.encrypted;
+      audit('backup', 'backup', null, 'نسخة احتياطية مجدولة (' + (Logic.backupScheduleOf(store.settings).mode === 'weekly' ? 'أسبوعية' : 'يومية') + ')',
+        done.name + (done.encrypted ? ' — مشفرة بباسورد' : ' — ' + PLAIN_BACKUP_WARNING));
       persist();
       return { ok: true, due: true, backupName: done.name,
-        encrypted: !!done.encrypted, warning: done.warning || '',
+        encrypted: !!done.encrypted, plainBecauseNoPassword,
+        warning: done.encrypted
+          ? 'النسخة المجدولة مشفرة بباسورد فتح المدير الحالي'
+          : (plainBecauseNoPassword ? noPasswordWarning
+            : PLAIN_BACKUP_WARNING),
         state: getState() };
     };
-    var result = safetyDownload('مجدولة', opts.password);
+    var result = safetyDownload('مجدولة', opts.password ||
+      (sched.encrypt && sessionBackupPassword ? sessionBackupPassword : null));
     return result && typeof result.then === 'function'
       ? result.then(finish) : finish(result);
   }
 
   function wipeAll(wipePassword) {
     var stored = store.settings.wipePasswordHash;
-    var check = stored ? verifyPassword(wipePassword || '', stored) : Promise.resolve(true);
-    return check.then(function (ok) {
-      if (!ok) return { ok: false, error: 'باسورد المسح غلط، ما اتمسحش حاجة' };
+    return guardedPasswordError('wipe', 'باسورد المسح', wipePassword,
+        stored, 'باسورد المسح غلط، ما اتمسحش حاجة').then(function (pwErr) {
+      if (pwErr) return { ok: false, error: pwErr };
       var safety = safetyDownload('قبل-المسح',
         stored && String(wipePassword || '').length >= 4 ? wipePassword : null);
       var finish = function (done) {
         if (!done || !done.ok)
           return { ok: false, error: 'ما قدرتش أنزّل نسخة أمان قبل المسح — ما اتمسحش حاجة' };
+        var beforeWipe = snapshotStore();
+        var beforeUser = currentUserId;
         TABLES.forEach(function (t) { store[t] = []; });
         store.journal = [];
+        store.completedSubmissions = {};
         store.settings.closedThrough = '';
         store.settings.lastBackupAt = '';
         store.settings.lastScheduledBackupAt = '';
         store.settings.lastScheduledBackupPath = '';
         store.settings.lastScheduledBackupError = '';
+        store.settings.lastScheduledBackupEncrypted = null;
+        store.settings.lastExternalBackupAt = '';
+        store.settings.lastExternalBackupEncrypted = false;
+        store.settings.backupSetupState = 'pending';
+        store.settings.uiModeNoticeSeen = true;
         store.settings.dataSchemaVersion = V26_SCHEMA_VERSION;
         store.settings.lastMigrationError = '';
         store.settings.appUsers = [];
+        store.settings.loginGuard = {};
+        sessionBackupPassword = '';
+        store.settings.paidBaselineRepairV2604 = true;
         currentUserId = 'admin';
         audit('wipe', 'data', null, 'مسح كل البيانات',
-          'اتنزّلت نسخة أمان قبل المسح' +
-          (done.encrypted ? ' مشفرة بباسورد المسح' : ' — ' + PLAIN_BACKUP_WARNING));
+          'نسخة أمان قبل المسح: ' + (done.name || '') +
+          (done.encrypted ? ' (مشفرة بباسورد المسح)'
+            : ' — ' + PLAIN_BACKUP_WARNING));
         persist();
+        if (store.__persistFailed) {
+          restoreStore(beforeWipe);
+          currentUserId = beforeUser;
+          return { ok: false, persistFailed: true, storageBlocked: true,
+            error: 'الحفظ واقف فالمسح اتلغى وبياناتك زي ما هي — نزّل نسخة احتياطية وفضّي مساحة الأول',
+            state: getState() };
+        }
         return { ok: true, state: getState(), backupName: done.name,
           encrypted: !!done.encrypted, warning: done.warning || '' };
       };
@@ -2457,21 +3355,30 @@ function syncSourceAfterCancel(tx) {
       a.click();
       setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 400);
       return { ok: true, name: a.download, encrypted: !!encrypted,
-        warning: encrypted ? '' : PLAIN_BACKUP_WARNING };
+        warning: encrypted ? 'النسخة مشفرة بباسورد فتح المدير الحالي — لو غيّرته احتفظ بالقديم لفتح النسخ القديمة' : PLAIN_BACKUP_WARNING };
     } catch (e) {
       return { ok: false, encrypted: !!encrypted,
-        warning: encrypted ? '' : PLAIN_BACKUP_WARNING };
+        warning: encrypted ? 'النسخة مشفرة بباسورد فتح المدير الحالي — لو غيّرته احتفظ بالقديم لفتح النسخ القديمة' : PLAIN_BACKUP_WARNING };
     }
+  }
+  function autoSafetyPassword() {
+    return Logic.backupScheduleOf(store.settings).encrypt &&
+      sessionBackupPassword ? sessionBackupPassword : null;
   }
   function safetyDownload(reason, password) {
     var exported = exportBackup();
+    var finish = function (done) {
+      done.orphanedAttachments = exported.orphanedAttachments || 0;
+      done.missingAttachments = exported.missingAttachments || 0;
+      return done;
+    };
     if (password && String(password).length >= 4) {
-      return encryptBackupJson(exported.json, password).then(function (enc) {
+      return encryptBackupJson(exported.json, password, true).then(function (enc) {
         if (!enc.ok) return { ok: false, encrypted: false, warning: PLAIN_BACKUP_WARNING };
-        return downloadBackupJson(enc.json, reason, true);
+        return finish(downloadBackupJson(enc.json, reason, true));
       });
     }
-    return downloadBackupJson(exported.json, reason, false);
+    return finish(downloadBackupJson(exported.json, reason, false));
   }
 
   /* النسخة تشمل المرفقات بملفاتها وسجل التدقيق والقيود الافتتاحية
@@ -2484,7 +3391,29 @@ function syncSourceAfterCancel(tx) {
     delete state.settings.users;
     delete state.settings.currentUser;
     delete state.settings.autoBackupWarning;
+    delete state.settings.persistFailed;
+    delete state.settings.persistErrorAt;
+    delete state.settings.storageBlocked;
+    delete state.settings.browserStorage;
+    delete state.settings.attachmentMaxBytes;
     delete state.settings.lastMigrationError;
+    delete state.settings.backupSchedule;
+    delete state.settings.backupSetupState;
+    delete state.settings.lastBackupAt;
+    delete state.settings.lastScheduledBackupAt;
+    delete state.settings.lastScheduledBackupPath;
+    delete state.settings.lastScheduledBackupError;
+    delete state.settings.lastExternalBackupAt;
+    delete state.settings.lastExternalBackupEncrypted;
+    delete state.settings.scheduledBackupEncrypted;
+    delete state.settings.autoBackupEncrypted;
+    delete state.settings.lastScheduledBackupEncrypted;
+    delete state.settings.lastIntegrityCheck;
+    (state.billings || []).forEach(function (b) {
+      b.paidBaseline = billingBaselineOf(b);
+      b.legacyPaidBaseline = b.paidBaseline;
+      b.paid = billingPaidTotal(state, b);
+    });
     var orphanedAttachments = 0;
     var missingAttachments = 0;
     state.attachments = (store.attachments || []).filter(function (a) {
@@ -2537,9 +3466,13 @@ function syncSourceAfterCancel(tx) {
       return { ok: false, error: check.event + extra, errors: check.errors };
     }
     var state = check.state;
+    if (Array.isArray(check.warnings))
+      importWarnings = importWarnings.concat(check.warnings.map(String));
     if (typeof Logic !== 'undefined' && Logic.ensurePartyCodes)
       Logic.ensurePartyCodes(state.parties || []); // نسخ v9 والأقدم بلا أكواد
-    migrateStateV26(state);
+    var importMigration = migrateStateV26(state);
+    if (importMigration.warnings && importMigration.warnings.length)
+      importWarnings = importWarnings.concat(importMigration.warnings);
     importWarnings = importWarnings.concat(sanitizeImportedAttachments(state));
     if (state.settings && typeof state.settings === 'object') {
       delete state.settings.users;
@@ -2553,12 +3486,15 @@ function syncSourceAfterCancel(tx) {
       getStateInternal(), state, previousClosedThrough);
     if (closedRestoreErr) return { ok: false, error: closedRestoreErr };
     var safety = safetyDownload('قبل-الاستيراد',
-      password && String(password).length >= 4 ? password : null);
+      password && String(password).length >= 4 ? password
+        : autoSafetyPassword());
     var finish = function (done) {
       if (!done || !done.ok)
         return { ok: false, error: 'ما قدرتش أنزّل نسخة أمان قبل الاسترجاع — ما اتغيرش أي بيانات' };
+      var beforeImport = snapshotStore();
       TABLES.forEach(function (t) { store[t] = Array.isArray(state[t]) ? state[t] : []; });
       store.journal = Array.isArray(state.journal) ? state.journal : [];
+      store.completedSubmissions = {};
       var seenJournalIds = new Set();
       store.journal.forEach(function (entry) {
         if (!entry.id || seenJournalIds.has(entry.id)) entry.id = uid();
@@ -2584,39 +3520,47 @@ function syncSourceAfterCancel(tx) {
         var st = state.settings;
         if (st.companyName) store.settings.companyName = st.companyName;
         if (st.taxRates) store.settings.taxRates = st.taxRates;
-        if (st.idleLockMinutes != null) store.settings.idleLockMinutes = Number(st.idleLockMinutes);
+        if (st.idleLockMinutes != null) { store.settings.idleLockMinutes = Number(st.idleLockMinutes);
+          store.settings.idleLockConfigured = true; }
         store.settings.actorName = st.actorName || '';
         var importedClosed = Logic.isDateStr(String(st.closedThrough || ''))
           ? st.closedThrough : '';
         store.settings.closedThrough =
           [previousClosedThrough, importedClosed].filter(Boolean).sort().pop() || '';
-        var schedule = st.backupSchedule || {};
-        store.settings.backupSchedule = {
-          mode: Logic.BACKUP_SCHEDULE_MODES.includes(schedule.mode) ? schedule.mode : 'off',
-          folder: String(schedule.folder || ''),
-          keep: Logic.normalizeBackupKeep(schedule.keep)
-        };
+        /* جدولة/مسار/تواريخ النسخ حالة جهاز محلي — لا تُستورد */
         store.settings.fxRates = st.fxRates || {};
+        store.settings.fxRatesUpdatedAt = Object.fromEntries(
+          Object.entries(st.fxRatesUpdatedAt &&
+              typeof st.fxRatesUpdatedAt === 'object'
+            ? st.fxRatesUpdatedAt : {})
+            .filter(function (e) { return st.fxRates && st.fxRates[e[0]] &&
+              Logic.isDateStr(String(e[1] || '').slice(0, 10)); })
+            .map(function (e) { return [e[0], String(e[1]).slice(0, 10)]; }));
         if (st.uiZoom != null) store.settings.uiZoom = Logic.normalizeUiZoom(st.uiZoom);
         if (st.uiFont != null) store.settings.uiFont = Logic.normalizeUiFont(st.uiFont);
         if (st.uiLang != null) store.settings.uiLang = Logic.normalizeUiLang(st.uiLang);
+        if (st.uiMode != null) { store.settings.uiMode = Logic.normalizeUiMode(st.uiMode); store.settings.uiModeNoticeSeen = true; }
+        else store.settings.uiModeNoticeSeen = Logic.normalizeUiModeNoticeSeen(st.uiModeNoticeSeen);
         if (st.deliveryAlertDays != null) store.settings.deliveryAlertDays = Logic.normalizeDeliveryAlertDays(st.deliveryAlertDays);
-        store.settings.lastBackupAt = st.lastBackupAt || '';
-        store.settings.lastScheduledBackupAt = st.lastScheduledBackupAt || '';
-        store.settings.lastScheduledBackupPath = st.lastScheduledBackupPath || '';
-        store.settings.lastScheduledBackupError = st.lastScheduledBackupError || '';
       }
       store.settings.dataSchemaVersion = V26_SCHEMA_VERSION;
+      store.settings.paidBaselineRepairV2604 = true;
       store.settings.lastMigrationError = '';
       if (previousClosedThrough &&
           (!state.settings || String(state.settings.closedThrough || '') < previousClosedThrough))
         importWarnings.push('الفترة المقفلة الحالية لحد ' + previousClosedThrough +
           ' فضلت مقفلة بعد الاسترجاع — افتحها بباسورد الفتح لو لازم');
       audit('import', 'backup', null, 'استرجاع نسخة احتياطية',
-        'اتنزّلت نسخة أمان قبل الاسترجاع' +
-        (done.encrypted ? ' مشفرة' : ' — ' + PLAIN_BACKUP_WARNING) +
+        'نسخة أمان قبل الاسترجاع: ' + (done.name || '') +
+        (done.encrypted ? ' (مشفرة)' : ' — ' + PLAIN_BACKUP_WARNING) +
         (importWarnings.length ? ' — ' + importWarnings.join('؛ ') : ''));
       persist();
+      if (store.__persistFailed) {
+        restoreStore(beforeImport);
+        return { ok: false, persistFailed: true, storageBlocked: true,
+          error: 'النسخة أكبر من مساحة التخزين المحلي فالاسترجاع اتلغى وبياناتك الحالية زي ما هي — قلّل المرفقات في النسخة أو استخدم نسخة الويندوز',
+          state: getState() };
+      }
       return { ok: true, state: getState(), backupName: done.name,
         encrypted: !!done.encrypted, warning: done.warning || '',
         warnings: importWarnings };
@@ -2675,8 +3619,11 @@ function syncSourceAfterCancel(tx) {
         lines: [{ accountId: accounts[1].id, method: 'bank_transfer', amount: 200000, ref: '' }],
         allocations: [{ partyId: parties[2].id, projectId: projects[0].id, billingId: billings[1].id, category: 'مواد', amount: 200000 }] },
       { kind: 'payment', date: '2026-11-25', description: 'دفعة مقاول الخرسانات', responsible: 'م. أحمد سامي',
+        /* البنك لا InstaPay: رصيد المحفظة التجريبي 45 ألفًا بس، فالسند
+         * كان بيقف عند تحذير السحب على المكشوف وما يتحفظش أصلًا،
+         * ويفضل مدفوع المستخلص بلا سند يمثله. */
         lines: [{ accountId: accounts[0].id, method: 'cash', amount: 300000, ref: '' },
-                { accountId: accounts[3].id, method: 'instapay', amount: 205200, ref: '' }],
+                { accountId: accounts[1].id, method: 'bank_transfer', amount: 205200, ref: '' }],
         allocations: [{ partyId: parties[4].id, projectId: projects[0].id, billingId: billings[2].id, category: 'مقاولو باطن', amount: 505200 }] },
       { kind: 'payment', date: '2026-12-01', description: 'أجور عمال أسبوعية', responsible: 'م. أحمد سامي',
         lines: [{ accountId: accounts[0].id, method: 'cash', amount: 145000, ref: '' }],
@@ -2702,7 +3649,17 @@ function syncSourceAfterCancel(tx) {
     saveItem('guarantees', { id: uid(), kind: 'نهائي', projectId: projects[0].id, bankName: 'بنك مصر', amount: 425000, cover: 106250, commission: 8500, expiryDate: '2027-07-31' });
     saveItem('guarantees', { id: uid(), kind: 'ابتدائي', projectId: projects[2].id, bankName: 'البنك التجاري الدولي', amount: 130000, cover: 32500, commission: 2600, expiryDate: '2027-01-10' });
     saveItem('recurring', { id: uid(), name: 'إيجار مكتب الشركة', amount: 25000, category: 'إدارية', projectId: null, dayOfMonth: 1, active: true });
+    // مقايسة تجريبية لعمارة التجمع = قيمة العقد 8,500,000 بالظبط (زي ويندوز)
+    saveItem('boqItems', { id: uid(), projectId: projects[0].id, description: 'خرسانة مسلحة للأساسات والهيكل', unit: 'م3', quantity: 2000, unitPrice: 1500 });
+    saveItem('boqItems', { id: uid(), projectId: projects[0].id, description: 'مباني طوب', unit: 'م2', quantity: 8000, unitPrice: 250 });
+    saveItem('boqItems', { id: uid(), projectId: projects[0].id, description: 'تشطيبات داخلية وخارجية', unit: 'مقطوعية', quantity: 1, unitPrice: 3500000 });
     txs.forEach(function (tx) { saveVoucher(tx); });
+    /* مدفوع المستخلصات التجريبية متغطي بسنداتها نفسها، فالأساس
+     * (baseline) صفر والمدفوع = تخصيصات السندات — الإصلاح هنا
+     * بيأكد الرقم من غير ما يضاعفه. */
+    repairPaidBaselinesInState({ billings: store.billings,
+      transactions: store.transactions, advances: store.advances });
+    store.settings.paidBaselineRepairV2604 = true;
   }
 
 
@@ -2737,9 +3694,12 @@ function syncSourceAfterCancel(tx) {
       }))
       return { ok: false, error: 'في فترة مقفلة لحد ' + closedThroughValue() +
         ' — الاستيراد ده بيغيّر رصيد أول مدة بأثر رجعي. افتح الفترة الأول أو استورد من غير أرصدة أول مدة' };
-    var partySafety = safetyDownload('قبل-استيراد-الجهات');
+    return Promise.resolve(
+      safetyDownload('قبل-استيراد-الجهات', autoSafetyPassword()))
+      .then(function (partySafety) {
     if (!partySafety.ok)
       return { ok: false, error: 'ما قدرتش أنزّل نسخة الأمان قبل الاستيراد — العملية وقفت عشان بياناتك ما تضيعش' };
+    var beforeParties = snapshotStore();
     items.forEach(function (raw) {
       var item = Object.assign({}, raw, { kind: kind });
       if (typeof Logic !== 'undefined' && Logic.mergeProtectedFields)
@@ -2753,13 +3713,19 @@ function syncSourceAfterCancel(tx) {
       'استيراد ' + kind + ' من ملف' + (data.fileName ? ': ' + data.fileName : ''),
       'جديد ' + (sum.new || 0) + '، تحديث ' + (sum.updates || 0) +
       '، تكرار متخطى ' + (sum.skipped || 0) + '، أخطاء ' + (sum.errors || 0) +
-      ' — اتنزّلت نسخة أمان قبل الاستيراد');
+      ' — نسخة أمان قبل الاستيراد: ' + (partySafety.name || ''));
     persist();
-    if (store.__persistFailed)
-      return { ok: false, error: 'التخزين المحلي في المتصفح ممتلئ — الاستيراد ما اتحفظش كله. نزّل نسخة احتياطية وقلّل المرفقات أو استخدم نسخة الويندوز' };
+    if (store.__persistFailed) {
+      restoreStore(beforeParties);
+      return { ok: false, persistFailed: true, storageBlocked: true,
+        error: 'التخزين المحلي في المتصفح ممتلئ — الاستيراد اتلغى وبياناتك زي ما هي. نزّل نسخة احتياطية وقلّل المرفقات أو استخدم نسخة الويندوز',
+        state: getState() };
+    }
     return { ok: true, state: getState(), report: plan,
       imported: items.length, backupName: partySafety.name,
-      encrypted: false, warning: PLAIN_BACKUP_WARNING };
+      encrypted: !!partySafety.encrypted,
+      warning: partySafety.warning || '' };
+      });
   }
 
   function importBudgets(data) {
@@ -2785,22 +3751,36 @@ function syncSourceAfterCancel(tx) {
     });
     if (budgetRetro)
       return { ok:false, error:'في فترة مقفلة ونشاط مشروع جواها — استيراد الخطة ده بيغيّر أرقام بأثر رجعي. افتح الفترة الأول' };
-    var budgetSafety = safetyDownload('قبل-استيراد-بنود-الخطة');
+    for (var vi=0;vi<items.length;vi++) {
+      var verr = Logic.validateBudgetItem(getStateInternal(), items[vi]);
+      if (verr) return { ok:false, error:verr };
+    }
+    return Promise.resolve(
+      safetyDownload('قبل-استيراد-بنود-الخطة', autoSafetyPassword()))
+      .then(function (budgetSafety) {
     if (!budgetSafety.ok)
       return { ok:false, error:'ما قدرتش أنزّل نسخة الأمان قبل الاستيراد — العملية وقفت عشان بياناتك ما تضيعش' };
+    var beforeBudgets = snapshotStore();
     for (var i=0;i<items.length;i++) {
       var err = Logic.validateBudgetItem(getStateInternal(), items[i]);
-      if (err) return { ok:false, error:err };
+      if (err) { restoreStore(beforeBudgets);
+        return { ok:false, error:err + ' — الاستيراد اتلغى كله وما اتحفظش جزئي' }; }
       saveItem('budgets', items[i]);
     }
     var sum = plan.summary || {};
     audit('import','budget',null,
       'استيراد بنود خطة من ملف' + (data.fileName ? ': ' + data.fileName : ''),
       'جديد '+(sum.new||0)+'، تحديث '+(sum.updates||0)+'، تكرار متخطى '+
-      (sum.skipped||0)+'، أخطاء '+(sum.errors||0)+' — اتنزّلت نسخة أمان قبل الاستيراد');
+      (sum.skipped||0)+'، أخطاء '+(sum.errors||0)+' — نسخة أمان: '+(budgetSafety.name||''));
     persist();
+    if (store.__persistFailed) { restoreStore(beforeBudgets);
+      return { ok:false, persistFailed:true, storageBlocked:true,
+        error:'التخزين المحلي ممتلئ — استيراد الخطة اتلغى وبياناتك زي ما هي',
+        state:getState() }; }
     return { ok:true, state:getState(), report:plan, imported:items.length,
-      backupName:budgetSafety.name, encrypted:false, warning:PLAIN_BACKUP_WARNING };
+      backupName:budgetSafety.name, encrypted:!!budgetSafety.encrypted,
+      warning:budgetSafety.warning || '' };
+      });
   }
   function importChartAccounts(data) {
     data = data || {};
@@ -2825,23 +3805,34 @@ function syncSourceAfterCancel(tx) {
       }))
       return { ok:false, error:'في فترة مقفلة لحد ' + closedThroughValue() +
         ' — الاستيراد ده بيعدّل حسابات دليل موجودة بأثر رجعي. افتح الفترة الأول' };
-    var chartSafety = safetyDownload('قبل-استيراد-دليل-الحسابات');
+    return Promise.resolve(
+      safetyDownload('قبل-استيراد-دليل-الحسابات', autoSafetyPassword()))
+      .then(function (chartSafety) {
     if (!chartSafety.ok)
       return { ok:false, error:'ما قدرتش أنزّل نسخة الأمان قبل الاستيراد — العملية وقفت عشان بياناتك ما تضيعش' };
+    var beforeChart = snapshotStore();
     for (var i=0;i<items.length;i++) {
       var item = Object.assign({}, items[i], {
         system: Logic.CHART.some(function(c){return c.code===String(items[i].code);}) });
       var r = saveChartAccount(item);
-      if (r.ok === false) return r;
+      if (r.ok === false) { restoreStore(beforeChart);
+        return { ok:false, error:(r.error || 'حساب غير صالح') +
+          ' — الاستيراد اتلغى كله وما اتحفظش جزئي' }; }
     }
     var sum = plan.summary || {};
     audit('import','chartAccount',null,
       'استيراد دليل حسابات من ملف' + (data.fileName ? ': ' + data.fileName : ''),
       'جديد '+(sum.new||0)+'، تحديث '+(sum.updates||0)+'، تكرار متخطى '+
-      (sum.skipped||0)+'، أخطاء '+(sum.errors||0)+' — اتنزّلت نسخة أمان قبل الاستيراد');
+      (sum.skipped||0)+'، أخطاء '+(sum.errors||0)+' — نسخة أمان: '+(chartSafety.name||''));
     persist();
+    if (store.__persistFailed) { restoreStore(beforeChart);
+      return { ok:false, persistFailed:true, storageBlocked:true,
+        error:'التخزين المحلي ممتلئ — استيراد الدليل اتلغى وبياناتك زي ما هي',
+        state:getState() }; }
     return { ok:true, state:getState(), report:plan, imported:items.length,
-      backupName:chartSafety.name, encrypted:false, warning:PLAIN_BACKUP_WARNING };
+      backupName:chartSafety.name, encrypted:!!chartSafety.encrypted,
+      warning:chartSafety.warning || '' };
+      });
   }
   function recordPrint(data) {
     data = data || {};
@@ -2860,43 +3851,206 @@ function syncSourceAfterCancel(tx) {
     return { ok: true, state: getState() };
   }
 
+  function checkForUpdates() {
+    if (typeof fetch !== 'function')
+      return Promise.resolve({ ok: false, error: 'فحص التحديث مش متاح في المتصفح ده' });
+    /* حد حجم صلب 1MB لرد GitHub (26.0.6) زي نسخة الويندوز:
+     * إجهاض فوري عند تجاوزه بدل تحميله كله في الذاكرة. */
+    var controller = typeof AbortController === 'function'
+      ? new AbortController() : null;
+    var tooLargeError = function () {
+      return new Error('رد GitHub أكبر من الحد المسموح (1MB) فأجهضنا الفحص');
+    };
+    return fetch('https://api.github.com/repos/hamedalshnawy-bot/Construction-company-erp/releases/latest', {
+      headers: { Accept: 'application/vnd.github+json' },
+      signal: controller ? controller.signal : undefined
+    }).then(function (r) {
+      if (!r.ok) throw new Error('GitHub رد بـ' + r.status);
+      var declared = Number(r.headers && r.headers.get
+        ? r.headers.get('content-length') : 0);
+      if (Logic.updateResponseTooLarge(declared)) {
+        if (controller) controller.abort();
+        throw tooLargeError();
+      }
+      if (!r.body || typeof r.body.getReader !== 'function')
+        return r.text().then(function (text) {
+          if (Logic.updateResponseTooLarge(
+              new TextEncoder().encode(text).length)) throw tooLargeError();
+          return JSON.parse(text);
+        });
+      var reader = r.body.getReader();
+      var chunks = []; var received = 0;
+      var pump = function () {
+        return reader.read().then(function (part) {
+          if (part.done) {
+            var all = new Uint8Array(received); var offset = 0;
+            chunks.forEach(function (c) { all.set(c, offset); offset += c.length; });
+            return JSON.parse(new TextDecoder().decode(all));
+          }
+          received += part.value.length;
+          if (Logic.updateResponseTooLarge(received)) {
+            if (controller) controller.abort();
+            if (reader.cancel) reader.cancel();
+            throw tooLargeError();
+          }
+          chunks.push(part.value);
+          return pump();
+        });
+      };
+      return pump();
+    }).then(function (release) {
+      var info = Logic.updateInfoFromRelease(release, Logic.APP_VERSION);
+      return Object.assign(info, { state: getState() });
+    }).catch(function (e) {
+      return { ok: false, error: 'ما قدرتش أفحص التحديث — راجع الإنترنت وجرّب تاني (' + String(e && e.message || e) + ')' };
+    });
+  }
+  /* 26.1.4: نفس حارس التكرار في db.js. */
+  function duplicateSaveGuard(action, data) {
+    if (['saveParty', 'saveBilling', 'saveVoucher', 'saveTransfer']
+        .indexOf(action) < 0) return null;
+    var warning = Logic.duplicateWarning(getStateInternal(), action, data);
+    if (!warning) return null;
+    return { ok: false, requiresConfirmation: true,
+      confirmationType: 'duplicate', duplicate: warning,
+      warnings: [warning.message], error: warning.message };
+  }
+  function submissionFingerprint(action, data) {
+    function clean(value) {
+      if (Array.isArray(value)) return value.map(clean);
+      if (value && typeof value === 'object') {
+        var out = {};
+        Object.keys(value).sort().forEach(function (k) {
+          if (['sessionToken', 'clientSubmissionId', 'confirmDuplicate',
+               'confirmFarDates', 'confirmOverdraft'].indexOf(k) >= 0) return;
+          out[k] = clean(value[k]);
+        });
+        return out;
+      }
+      return value === undefined ? null : value;
+    }
+    return sha256(JSON.stringify({ action: action, data: clean(data || {}) }));
+  }
+  var IDEMPOTENT_SAVE_ACTIONS = LIMIT_GUARD_ACTIONS.concat(
+    ['saveSettings', 'saveUser', 'addAttachment', 'closePeriod']);
+
   /* ---------- موجّه الأكشنز (نفس db.js) ---------- */
-  function handle(action, data) {
+  var persistProbed = false;
+  function handleInternal(action, data) {
     load();
     data = data || {};
+    /* كشف مبكر مرة واحدة: لو التخزين مقفول/ممتلئ من أول فتح،
+     * التنبيه يظهر قبل ما المستخدم يدخل شغل جديد ما يتحفظش. */
+    if (!persistProbed) {
+      persistProbed = true;
+      if (!store.__persistFailed) persist();
+    }
+    /* v26.1.0: الشبكة والمزامنة في نسخة الويندوز فقط. الحالة ترجع
+     * mode:'browser' عشان الواجهة تعرض الشرح، وباقي أكشنز network*
+     * ترجع خطأ عربي واضح — قبل حراس الصلاحيات عشان زر الشبكة في
+     * شاشة الدخول يشتغل قبل تسجيل الدخول أصلًا. */
+    if (typeof action === 'string' && action.indexOf('network') === 0) {
+      if (action === 'networkStatus') {
+        return Promise.resolve({ ok: true, network: {
+          mode: 'browser', connected: false, serverRunning: false,
+          host: '', port: 48123, addresses: [], deviceName: '',
+          user: null, outboxPending: 0, outboxConflicts: 0,
+          lastSyncAt: null, lastError: '', pairing: null,
+          devices: [], conflicts: [], version: APP_VERSION } });
+      }
+      return Promise.resolve({ ok: false,
+        error: 'الشبكة والمزامنة متاحة في نسخة الويندوز فقط — نسخة المتصفح بتشتغل على جهاز واحد بس. افتح البرنامج من نسخة الويندوز المسطبة عشان توصل كمبيوتر المدير بأجهزة الموظفين' });
+    }
     var permErr = permissionGuard(action, data);
     if (permErr) return Promise.resolve({ ok: false, error: permErr });
+    var persistErr = persistGuard(action);
+    if (persistErr) return Promise.resolve(persistErr);
+    var guardErr = guardSaveInput(action, data);
+    if (guardErr) return Promise.resolve(guardErr);
+    var duplicateGuard = duplicateSaveGuard(action, data);
+    if (duplicateGuard) return Promise.resolve(duplicateGuard);
     switch (action) {
       case 'getState': return Promise.resolve({ ok: true, state: getState() });
+      case 'getStatePage': return Promise.resolve(getStatePage(data));
+      case 'retryPersist': {
+        var savedNow = persist();
+        return Promise.resolve(savedNow
+          ? { ok: true, persistFailed: false, state: getState() }
+          : { ok: false, persistFailed: true, storageBlocked: true,
+              error: 'الحفظ لسه واقف — فضّي مساحة في المتصفح أو احذف مرفقات كبيرة وجرّب تاني، ونزّل نسخة احتياطية دلوقتي احتياطيًا',
+              state: getState() });
+      }
       case 'login': {
         var userId = data.userId || 'admin';
+        /* v26.0.4: قفل مؤقت متصاعد بعد محاولات غلط متكررة،
+         * وحتى الباسورد الصح يستنى لحد ما القفل يخلص. الباسورد
+         * القديم القصير يفضل يدخل عادي — الحد الجديد للجديد بس. */
+        var lockUser = userId === 'admin' ? null
+          : appUsers().find(function (u) { return u.id === userId; });
+        var locked = loginLockedResult(
+          userId === 'admin' ? 'admin' : 'user:' + String(userId).slice(0, 80),
+          userId === 'admin' ? 'المدير الرئيسي'
+            : lockUser && lockUser.active !== false
+              ? (lockUser.name || lockUser.username) : 'المستخدم ده');
+        if (locked) return Promise.resolve(locked);
         if (userId === 'admin') {
           var stored = store.settings.openPasswordHash;
-          var verifyAdmin = stored ? verifyPassword(data.password || '', stored)
-            : Promise.resolve(true);
-          return verifyAdmin.then(function (ok) {
-            if (!ok) return { ok: false, error: 'باسورد المدير الرئيسي غلط' };
+          var verifyAdmin = stored
+            ? verifyPasswordDetailed(data.password || '', stored)
+            : Promise.resolve({ ok: true, needsUpgrade: false });
+          return verifyAdmin.then(function (verified) {
+            if (!verified.ok) {
+              var delay = recordLoginFailure('admin', 'المدير الرئيسي');
+              return loginFailureResult('باسورد المدير الرئيسي غلط', delay);
+            }
+            clearLoginGuard('admin');
             currentUserId = 'admin';
+            sessionBackupPassword = stored ? String(data.password || '') : '';
             migrateBrowserV26IfNeeded();
+            repairPaidBaselinesOnce();
             audit('login', 'settings', 'admin', 'دخول المستخدم: ' + actorName(), '');
-            persist();
-            return { ok: true, state: getState() };
+            var finishAdminLogin = function () {
+              persist();
+              return { ok: true, state: getState() };
+            };
+            if (verified.needsUpgrade && stored)
+              return upgradePasswordHash(data.password || '', function (h) {
+                store.settings.openPasswordHash = h;
+              }).then(finishAdminLogin);
+            return finishAdminLogin();
           });
         }
         var loginUser = appUsers().find(function (u) { return u.id === userId; });
-        if (!loginUser || loginUser.active === false)
-          return Promise.resolve({ ok: false, error: 'المستخدم ده مش موجود أو متوقف' });
-        return verifyPassword(data.password || '', loginUser.passwordHash).then(function (ok) {
-          if (!ok) return { ok: false, error: 'باسورد المستخدم غلط' };
+        if (!loginUser || loginUser.active === false) {
+          var unknownKey = 'user:' + String(userId).slice(0, 80);
+          recordLoginFailure(unknownKey, 'مستخدم غير معروف/متوقف');
+          return Promise.resolve(
+            { ok: false, error: 'المستخدم ده مش موجود أو متوقف' });
+        }
+        return verifyPasswordDetailed(data.password || '', loginUser.passwordHash).then(function (verified) {
+          if (!verified.ok) {
+            var delay2 = recordLoginFailure('user:' + loginUser.id, loginUser.name || loginUser.username);
+            return loginFailureResult('باسورد المستخدم غلط', delay2);
+          }
+          clearLoginGuard('user:' + loginUser.id);
           currentUserId = loginUser.id;
+          sessionBackupPassword = '';
           audit('login', 'settings', loginUser.id, 'دخول المستخدم: ' + actorName(), '');
-          persist();
-          return { ok: true, state: getState() };
+          var finishUserLogin = function () {
+            persist();
+            return { ok: true, state: getState() };
+          };
+          if (verified.needsUpgrade)
+            return upgradePasswordHash(data.password || '', function (h) {
+              loginUser.passwordHash = h;
+            }).then(finishUserLogin);
+          return finishUserLogin();
         });
       }
       case 'logout': {
         var who = actorName();
         currentUserId = null;
+        sessionBackupPassword = '';
         if (appUsers().length || store.settings.openPasswordHash)
           audit('logout', 'settings', null, 'خروج المستخدم: ' + who, '');
         persist();
@@ -2913,8 +4067,10 @@ function syncSourceAfterCancel(tx) {
             String(u.username || u.name).trim().toLowerCase() === username.toLowerCase(); }))
           return Promise.resolve({ ok: false, error: 'اسم الدخول ده مستخدم قبل كده — اختار اسم تاني' });
         var upassword = String(data.password || '');
-        if ((!existingUser || upassword) && upassword.length < 4)
-          return Promise.resolve({ ok: false, error: 'باسورد المستخدم لازم يكون 4 حروف أو أرقام على الأقل' });
+        if (!existingUser || upassword) {
+          var upwErr = passwordPolicyErrorLocal(upassword, 'باسورد المستخدم');
+          if (upwErr) return Promise.resolve({ ok: false, error: upwErr });
+        }
         var applyUser = function (hash) {
           var user = existingUser || { id: uitem.id || uid() };
           user.name = uname; user.username = username;
@@ -2943,24 +4099,106 @@ function syncSourceAfterCancel(tx) {
         return Promise.resolve({ ok: true, state: getState() });
       }
       case 'setupPasswords': {
-        var jobs = [];
-        if (data.openPassword) jobs.push(hashPassword(data.openPassword).then(function (h) { store.settings.openPasswordHash = h; }));
-        if (data.wipePassword) jobs.push(hashPassword(data.wipePassword).then(function (h) { store.settings.wipePasswordHash = h; }));
-        return Promise.all(jobs).then(function () {
-          audit('settings', 'settings', null, 'تعيين باسوردات البرنامج', '');
-          persist(); return { ok: true, state: getState() };
+        var openPw = data.openPassword || '';
+        var wipePw = data.wipePassword || '';
+        if (!openPw && !wipePw)
+          return Promise.resolve({ ok: false,
+            error: 'اكتب باسورد فتح أو باسورد مسح الأول' });
+        var setupErr = (openPw
+            ? passwordPolicyErrorLocal(openPw, 'باسورد الفتح') : null) ||
+          (wipePw
+            ? passwordPolicyErrorLocal(wipePw, 'باسورد المسح') : null);
+        if (setupErr) return Promise.resolve({ ok: false, error: setupErr });
+        if (openPw && wipePw && String(openPw) === String(wipePw))
+          return Promise.resolve({ ok: false,
+            error: 'باسورد الفتح وباسورد المسح ما ينفعش يكونوا زي بعض — المسح لازم باسورد مختلف عشان ما يتمسحش كل حاجة بباسورد الدخول اليومي' });
+        /* تعيين فوق باسورد موجود يطلب الحالي، ومنع التطابق مع
+         * الباسورد التاني الثابت عبر التحقق من الـhash المخزن. */
+        var setupChecks = [];
+        if (openPw && store.settings.wipePasswordHash && !wipePw)
+          setupChecks.push(verifyPassword(openPw,
+            store.settings.wipePasswordHash).then(function (same) {
+              return same ? 'باسورد الفتح وباسورد المسح ما ينفعش يكونوا زي بعض' : null;
+            }));
+        if (wipePw && store.settings.openPasswordHash && !openPw)
+          setupChecks.push(verifyPassword(wipePw,
+            store.settings.openPasswordHash).then(function (same) {
+              return same ? 'باسورد الفتح وباسورد المسح ما ينفعش يكونوا زي بعض' : null;
+            }));
+        if (openPw && store.settings.openPasswordHash)
+          setupChecks.push(guardedPasswordError('change-open',
+            'باسورد الفتح', data.currentOpen || data.currentOpenPassword,
+            store.settings.openPasswordHash, 'باسورد الفتح الحالي غلط'));
+        if (wipePw && store.settings.wipePasswordHash)
+          setupChecks.push(guardedPasswordError('change-wipe',
+            'باسورد المسح', data.currentWipe || data.currentWipePassword,
+            store.settings.wipePasswordHash, 'باسورد المسح الحالي غلط'));
+        var hadOpenPassword = !!store.settings.openPasswordHash;
+        return Promise.all(setupChecks).then(function (errs) {
+          var firstErr = errs.filter(Boolean)[0];
+          if (firstErr) return { ok: false, error: firstErr };
+          var jobs = [];
+          if (openPw) jobs.push(hashPassword(openPw).then(function (h) { store.settings.openPasswordHash = h; sessionBackupPassword = openPw;
+            applyDefaultIdleLockOnFirstPassword(hadOpenPassword); }));
+          if (wipePw) jobs.push(hashPassword(wipePw).then(function (h) { store.settings.wipePasswordHash = h; }));
+          return Promise.all(jobs).then(function () {
+            clearLoginGuard('admin');
+            audit('settings', 'settings', null, 'تعيين باسوردات البرنامج',
+              [openPw ? 'باسورد الفتح' : '', wipePw ? 'باسورد المسح' : '']
+                .filter(Boolean).join(' و'));
+            persist(); return { ok: true, state: getState() };
+          });
         });
       }
       case 'changePasswords': {
-        var cur = store.settings.openPasswordHash;
-        var verify = cur ? verifyPassword(data.currentOpen || '', cur) : Promise.resolve(true);
-        return verify.then(function (ok) {
-          if (!ok) return { ok: false, error: 'باسورد الفتح الحالي غلط' };
+        var newOpenPw = data.newOpen || '';
+        var newWipePw = data.newWipe || '';
+        if (!newOpenPw && !newWipePw)
+          return Promise.resolve({ ok: false,
+            error: 'اكتب الباسورد الجديد الأول' });
+        var changeErr = (newOpenPw
+            ? passwordPolicyErrorLocal(newOpenPw, 'باسورد الفتح الجديد') : null) ||
+          (newWipePw
+            ? passwordPolicyErrorLocal(newWipePw, 'باسورد المسح الجديد') : null);
+        if (changeErr) return Promise.resolve({ ok: false, error: changeErr });
+        if (newOpenPw && newWipePw && String(newOpenPw) === String(newWipePw))
+          return Promise.resolve({ ok: false,
+            error: 'باسورد الفتح وباسورد المسح ما ينفعش يكونوا زي بعض — المسح لازم باسورد مختلف عشان ما يتمسحش كل حاجة بباسورد الدخول اليومي' });
+        /* تغيير الفتح يطلب الحالي، وتغيير المسح يطلب currentWipe
+         * إن وجد باسورد مسح أصلًا — مع قفل مؤقت عند التكرار الغلط،
+         * ومنع التطابق مع الباسورد التاني الثابت. */
+        var changeChecks = [];
+        if (newOpenPw && store.settings.wipePasswordHash && !newWipePw)
+          changeChecks.push(verifyPassword(newOpenPw,
+            store.settings.wipePasswordHash).then(function (same) {
+              return same ? 'باسورد الفتح وباسورد المسح ما ينفعش يكونوا زي بعض' : null;
+            }));
+        if (newWipePw && store.settings.openPasswordHash && !newOpenPw)
+          changeChecks.push(verifyPassword(newWipePw,
+            store.settings.openPasswordHash).then(function (same) {
+              return same ? 'باسورد الفتح وباسورد المسح ما ينفعش يكونوا زي بعض' : null;
+            }));
+        if (newOpenPw && store.settings.openPasswordHash)
+          changeChecks.push(guardedPasswordError('change-open',
+            'باسورد الفتح', data.currentOpen || data.currentOpenPassword,
+            store.settings.openPasswordHash, 'باسورد الفتح الحالي غلط'));
+        if (newWipePw && store.settings.wipePasswordHash)
+          changeChecks.push(guardedPasswordError('change-wipe',
+            'باسورد المسح', data.currentWipe || data.currentWipePassword,
+            store.settings.wipePasswordHash, 'باسورد المسح الحالي غلط'));
+        var hadOpenPassword = !!store.settings.openPasswordHash;
+        return Promise.all(changeChecks).then(function (errs) {
+          var firstErr = errs.filter(Boolean)[0];
+          if (firstErr) return { ok: false, error: firstErr };
           var jobs = [];
-          if (data.newOpen) jobs.push(hashPassword(data.newOpen).then(function (h) { store.settings.openPasswordHash = h; }));
-          if (data.newWipe) jobs.push(hashPassword(data.newWipe).then(function (h) { store.settings.wipePasswordHash = h; }));
+          if (newOpenPw) jobs.push(hashPassword(newOpenPw).then(function (h) { store.settings.openPasswordHash = h; sessionBackupPassword = newOpenPw;
+            applyDefaultIdleLockOnFirstPassword(hadOpenPassword); }));
+          if (newWipePw) jobs.push(hashPassword(newWipePw).then(function (h) { store.settings.wipePasswordHash = h; }));
           return Promise.all(jobs).then(function () {
-            audit('settings', 'settings', null, 'تغيير باسوردات البرنامج', '');
+            clearLoginGuard('admin');
+            audit('settings', 'settings', null, 'تغيير باسوردات البرنامج',
+              [newOpenPw ? 'باسورد الفتح' : '', newWipePw ? 'باسورد المسح' : '']
+                .filter(Boolean).join(' و'));
             persist(); return { ok: true, state: getState() };
           });
         });
@@ -3117,10 +4355,33 @@ function syncSourceAfterCancel(tx) {
         prepared.item.paid = billingPaidTotal(getStateInternal(), prepared.item);
         if (prepared.item.status !== 'rejected')
           prepared.item.status = Logic.billingStatusOf(getStateInternal(), prepared.item);
+        if (existingBil && Logic.resetBillingApprovalOnFinancialEdit)
+          Logic.resetBillingApprovalOnFinancialEdit(existingBil,
+            prepared.item, actorName(), new Date().toISOString());
+        if (!existingBil) {
+          prepared.item.approvalStatus = 'draft';
+          prepared.item.approvalHistory = [{ from: null, to: 'draft',
+            by: actorName(), at: new Date().toISOString(), note: '' }];
+        }
         auditSave('billings', 'billing', prepared.item,
           (prepared.item.number || 'مستخلص') + ' — صافي ' +
             Logic.fmt(prepared.item.net) + ' جنيه');
         break;
+      }
+      case 'billingApprovalStatus': {
+        var existingApproval = store.billings.find(function (x) {
+          return x.id === data.id; });
+        var applied = Logic.applyBillingApproval(existingApproval,
+          data.status, actorName(), new Date().toISOString(), data.note);
+        if (applied.error)
+          return Promise.resolve({ ok: false, error: applied.error });
+        saveItem('billings', applied.item);
+        audit('billing_approval', 'billing', applied.item.id,
+          (applied.item.number || 'مستخلص') + ' — اعتماد: ' +
+            Logic.BILLING_APPROVAL_STATUS[applied.from] + ' ← ' +
+            Logic.BILLING_APPROVAL_STATUS[applied.to],
+          data.note ? String(data.note).trim() : '');
+        return Promise.resolve({ ok: true, state: getState() });
       }
       case 'saveBoqItem': return Promise.resolve(saveBoqItem(data.item));
       case 'deleteBoqItem': return Promise.resolve(deleteBoqItem(data.id));
@@ -3195,6 +4456,9 @@ function syncSourceAfterCancel(tx) {
           adv.voucherNo = Logic.nextAdvanceNo(store.advances);
         auditSave('advances', 'advance', adv,
           'سلفة / عهدة ' + adv.voucherNo + ' — ' + Logic.fmt(adv.amount) + ' جنيه');
+        syncBillingPaidFields(((existingAdv && existingAdv.settlements) || [])
+          .concat(adv.settlements || [])
+          .map(function (x) { return x && x.billingId; }));
         break;
       }
       case 'saveBudget': {
@@ -3349,6 +4613,11 @@ function syncSourceAfterCancel(tx) {
           return Promise.resolve({ ok: false, error: 'إجمالي يومية العمال لازم يكون أكبر من صفر' });
         if (lab.advances > lab.workers * lab.dailyWage)
           return Promise.resolve({ ok: false, error: 'سلف يومية العمال أكبر من إجمالي اليومية' });
+        lab.boqItemId = lab.boqItemId || null;
+        var laborBoqErr = Logic.boqItemRefError(getStateInternal(),
+          lab.projectId, lab.boqItemId, 'بند مقايسة اليومية');
+        if (laborBoqErr)
+          return Promise.resolve({ ok: false, error: laborBoqErr });
         if (lab.workerId) {
           var labWorkerErr = refError(getStateInternal(), 'parties', lab.workerId,
             'عامل اليومية', { existingId: existingLab && existingLab.workerId });
@@ -3412,20 +4681,44 @@ function syncSourceAfterCancel(tx) {
         if (s.backupSchedule && s.backupSchedule.mode &&
             !Logic.BACKUP_SCHEDULE_MODES.includes(s.backupSchedule.mode))
           return Promise.resolve({ ok: false, error: 'وضع جدولة النسخ الاحتياطي مش معروف' });
+        if (s.backupSetupState != null &&
+            ['pending', 'configured', 'skipped']
+              .indexOf(String(s.backupSetupState)) < 0)
+          return Promise.resolve({ ok: false, error: 'حالة إعداد النسخ الاحتياطي مش معروفة' });
         if (s.companyName != null) store.settings.companyName = s.companyName;
         if (s.taxRates) store.settings.taxRates = s.taxRates;
-        if (s.idleLockMinutes != null) store.settings.idleLockMinutes = Number(s.idleLockMinutes);
+        if (s.idleLockMinutes != null) {
+          if (Number(s.idleLockMinutes) !== Number(before.idleLockMinutes || 0))
+            store.settings.idleLockConfigured = true;
+          store.settings.idleLockMinutes = Number(s.idleLockMinutes);
+        }
         if (s.actorName != null) store.settings.actorName = String(s.actorName).trim();
         if (s.backupSchedule) store.settings.backupSchedule = {
           mode: Logic.BACKUP_SCHEDULE_MODES.includes(s.backupSchedule.mode)
             ? s.backupSchedule.mode : 'off',
           folder: String(s.backupSchedule.folder || ''),
-          keep: Logic.normalizeBackupKeep(s.backupSchedule.keep)
+          keep: Logic.normalizeBackupKeep(s.backupSchedule.keep),
+          encrypt: s.backupSchedule.encrypt !== false
         };
-        if (s.fxRates) store.settings.fxRates = s.fxRates;
+        if (s.backupSetupState != null)
+          store.settings.backupSetupState = String(s.backupSetupState);
+        if (s.fxRates) {
+          store.settings.fxRates = s.fxRates;
+          var prevStamps = before.fxRatesUpdatedAt || {};
+          var stamps = {};
+          Object.keys(s.fxRates).forEach(function (key) {
+            stamps[key] = Number((before.fxRates || {})[key]) ===
+                Number(s.fxRates[key]) && prevStamps[key]
+              ? prevStamps[key] : Logic.localDate();
+          });
+          store.settings.fxRatesUpdatedAt = stamps;
+        }
         if (s.uiZoom != null) store.settings.uiZoom = Logic.normalizeUiZoom(s.uiZoom);
         if (s.uiFont != null) store.settings.uiFont = Logic.normalizeUiFont(s.uiFont);
         if (s.uiLang != null) store.settings.uiLang = Logic.normalizeUiLang(s.uiLang);
+        if (s.uiMode != null) { store.settings.uiMode = Logic.normalizeUiMode(s.uiMode); store.settings.uiModeNoticeSeen = true; }
+        if (s.uiModeNoticeSeen != null) store.settings.uiModeNoticeSeen = Logic.normalizeUiModeNoticeSeen(s.uiModeNoticeSeen);
+        if (s.networkUiEnabled != null) store.settings.networkUiEnabled = Logic.normalizeNetworkUiEnabled(s.networkUiEnabled);
         if (s.deliveryAlertDays != null) store.settings.deliveryAlertDays = Logic.normalizeDeliveryAlertDays(s.deliveryAlertDays);
         var changed = [];
         if (s.taxRates && JSON.stringify(s.taxRates) !== JSON.stringify(before.taxRates))
@@ -3464,6 +4757,8 @@ function syncSourceAfterCancel(tx) {
       case 'exportBackup': {
         var exp = exportBackup();
         store.settings.lastBackupAt = new Date().toISOString();
+        store.settings.lastExternalBackupAt = store.settings.lastBackupAt;
+        store.settings.lastExternalBackupEncrypted = false;
         audit('backup', 'backup', null, 'تنزيل نسخة احتياطية', PLAIN_BACKUP_WARNING);
         persist();
         exp.state = getState();
@@ -3473,6 +4768,8 @@ function syncSourceAfterCancel(tx) {
         return encryptBackupJson(exportBackup().json, data.password).then(function (enc) {
           if (!enc.ok) return enc;
           store.settings.lastBackupAt = new Date().toISOString();
+          store.settings.lastExternalBackupAt = store.settings.lastBackupAt;
+          store.settings.lastExternalBackupEncrypted = true;
           audit('backup', 'backup', null, 'تنزيل نسخة احتياطية مشفرة بباسورد', '');
           persist();
           enc.state = getState();
@@ -3482,20 +4779,73 @@ function syncSourceAfterCancel(tx) {
       case 'importParties': return Promise.resolve(importParties(data));
       case 'importBudgets': return Promise.resolve(importBudgets(data));
       case 'importChartAccounts': return Promise.resolve(importChartAccounts(data));
+      case 'runIntegrityCheck': {
+        var fullIntegrity = Logic.dataIntegrityCheck(getStateInternal());
+        store.settings.lastIntegrityCheck =
+          Logic.integrityStatusForUser(fullIntegrity, false);
+        persist();
+        var integrityUser = currentUser();
+        var canIntegrityDetails = !integrityUser ||
+          integrityUser.role === 'admin' ||
+          userCanLocal(integrityUser, 'accountant', 'view');
+        return Promise.resolve({ ok: true,
+          integrity: Logic.integrityStatusForUser(fullIntegrity,
+            canIntegrityDetails),
+          state: getState() });
+      }
+      case 'checkForUpdates': return checkForUpdates();
+      case 'openExternal': {
+        var extUrl = String(data.url || '');
+        var extOk = false;
+        try {
+          var parsedUrl = new URL(extUrl);
+          extOk = parsedUrl.protocol === 'https:' &&
+            (parsedUrl.hostname === 'github.com' ||
+             parsedUrl.hostname.endsWith('.github.com'));
+        } catch (e) { extOk = false; }
+        if (!extOk)
+          return Promise.resolve({ ok: false,
+            error: 'الرابط الخارجي المسموح هو GitHub بس' });
+        if (typeof window !== 'undefined' && window.open)
+          window.open(extUrl, '_blank', 'noopener');
+        return Promise.resolve({ ok: true });
+      }
       case 'recordPrint': return Promise.resolve(recordPrint(data));
       case 'recordExport': return Promise.resolve(recordExport(data));
       case 'manualBackup': {
-        var manualResult = safetyDownload('يدوي',
-          data.password && String(data.password).length >= 4 ? data.password : null);
+        if (data.password) {
+          var manualPwErr = passwordPolicyErrorLocal(data.password,
+            'باسورد النسخة المشفرة');
+          if (manualPwErr)
+            return Promise.resolve({ ok: false, error: manualPwErr });
+        }
+        var manualPassword = data.password ||
+          (Logic.backupScheduleOf(store.settings).encrypt &&
+           sessionBackupPassword ? sessionBackupPassword : '');
+        var manualExported = exportBackup();
+        var manualResult = manualPassword
+          ? encryptBackupJson(manualExported.json, manualPassword, !data.password)
+              .then(function (enc) {
+                if (!enc.ok) return enc;
+                var doneEnc = downloadBackupJson(enc.json, 'يدوي', true);
+                doneEnc.orphanedAttachments =
+                  manualExported.orphanedAttachments || 0;
+                return doneEnc;
+              })
+          : safetyDownload('يدوي', null);
         var finishManual = function (done) {
           if (!done || !done.ok)
             return { ok: false, error: 'ما قدرتش أنزّل ملف النسخة الاحتياطية' };
           store.settings.lastBackupAt = new Date().toISOString();
-          audit('backup', 'backup', null, 'نسخة أمان يدوية (تنزيل ملف)',
-            done.encrypted ? 'مشفرة بباسورد' : PLAIN_BACKUP_WARNING);
+          store.settings.lastExternalBackupAt = store.settings.lastBackupAt;
+          store.settings.lastExternalBackupEncrypted = !!done.encrypted;
+          audit('backup', 'backup', null, 'نسخة أمان يدوية',
+            done.name + (done.encrypted ? ' — مشفرة بباسورد'
+              : ' — ' + PLAIN_BACKUP_WARNING));
           persist();
           return { ok: true, backupName: done.name,
             encrypted: !!done.encrypted, warning: done.warning || '',
+            orphanedAttachments: done.orphanedAttachments || 0,
             state: getState() };
         };
         return manualResult && typeof manualResult.then === 'function'
@@ -3503,15 +4853,126 @@ function syncSourceAfterCancel(tx) {
           : Promise.resolve(finishManual(manualResult));
       }
       case 'seedDemo': {
-        var hasData = TABLES.some(function (t) { return store[t].length; }) || store.journal.length > 0;
+        var hasData = TABLES.some(function (t) {
+          return t !== 'auditLog' && store[t].length; }) || store.journal.length > 0;
         if (hasData) return Promise.resolve({ ok: false, error: 'البيانات التجريبية ما تنفعش فوق بيانات موجودة فعلًا — ما اتغيرش حاجة' });
         seedDemo();
+        if (typeof Logic !== 'undefined' && Logic.ensurePartyCodes)
+          Logic.ensurePartyCodes(store.parties);
         break;
       }
       default: return Promise.resolve({ ok: false, error: 'أكشن غير معروف: ' + action });
     }
     persist();
     return Promise.resolve({ ok: true, state: getState() });
+  }
+
+  /* 26.2.2/26.2.3: نفس معرف الإرسال لا ينفذ الحفظ مرتين، حتى
+   * بعد إعادة فتح الصفحة. كتابة التخزين مؤجلة طول تنفيذ
+   * العملية، ثم تُكتب العملية وسجل منع التكرار في persist()
+   * واحدة فعلًا؛ فشلها يعني أن القرص لم يتغير، فيرجع بالذاكرة
+   * لما قبل العملية وتكون رسالة الإلغاء صادقة. الحفظات
+   * المعرّفة متسلسلة في طابور حتى لا تتداخل كتاباتها المؤجلة.
+   * حدّ صريح: الحماية بنفس المعرف فقط؛ كتابة السند من جديد
+   * بعد إعادة الفتح تأخذ معرفًا جديدًا، وحمايتها تحذير
+   * التكرار (نفس الرقم/المورد أو سند مطابق) لا هذا السجل. */
+  var submissionQueue = Promise.resolve();
+  async function handle(action, data) {
+    data = data || {};
+    load();
+    var submissionId = String(data.clientSubmissionId || '').trim();
+    if (!submissionId || IDEMPOTENT_SAVE_ACTIONS.indexOf(action) < 0)
+      return handleInternal(action, data);
+    if (submissionId.length > 128)
+      return { ok: false,
+        error: 'معرف عملية الحفظ غير صالح — حدّث الشاشة وحاول تاني' };
+    var key = String(currentUserId || 'none') + '|' + action + '|' + submissionId;
+    var fingerprint = await submissionFingerprint(action, data);
+    pruneCompletedSubmissions();
+    var completed = store.completedSubmissions[key];
+    if (completed) {
+      if (completed.fingerprint !== fingerprint)
+        return { ok: false,
+          error: 'معرف عملية الحفظ ده اتستخدم قبل كده لبيانات مختلفة — حدّث الشاشة وحاول تاني' };
+      var replay = cloneJson(completed.result);
+      var hadState = !!replay.__hasState;
+      delete replay.__hasState;
+      replay.duplicateSubmission = true;
+      if (hadState) replay.state = getState();
+      return replay;
+    }
+    var active = activeSubmissions.get(key);
+    if (active) {
+      if (active.fingerprint !== fingerprint)
+        return { ok: false,
+          error: 'معرف عملية الحفظ ده اتستخدم قبل كده لبيانات مختلفة — حدّث الشاشة وحاول تاني' };
+      return active.promise.then(function (result) {
+        var copy = cloneJson(result || { ok: true });
+        copy.duplicateSubmission = true;
+        if (copy.state) copy.state = getState();
+        return copy;
+      });
+    }
+    var execute = function () {
+      /* لو الحفظ كان واقفًا والمساحة اتفضّت برا البرنامج،
+       * المحاولة الحقيقية دي ترفع المنع قبل ما نبدأ التأجيل. */
+      if (store.__persistFailed) persist();
+      var before = snapshotStore();
+      persistDeferDepth += 1;
+      persistDeferredDirty = false;
+      var settle = function (rawResult) {
+        persistDeferDepth -= 1;
+        var result = enrichSubmissionResult(rawResult, action, data);
+        activeSubmissions.delete(key);
+        var success = result && result.ok !== false &&
+          !result.requiresConfirmation;
+        if (success) {
+          store.completedSubmissions[key] = {
+            fingerprint: fingerprint,
+            result: durableSubmissionResult(result),
+            at: Date.now()
+          };
+          pruneCompletedSubmissions();
+        }
+        /* الكتابة الحقيقية الوحيدة: العملية وسجل منع التكرار
+         * معًا عند النجاح، أو ما علّمه التنفيذ عند غير النجاح. */
+        if (success || persistDeferredDirty) {
+          if (!persist()) {
+            /* القرص لم يتغير أثناء العملية (الكتابة كانت
+             * مؤجلة)، فالتراجع بالذاكرة يطابق القرص فعلًا:
+             * لا عملية مختفية تظهر بعد إعادة الفتح. */
+            restoreStore(before);
+            if (result && result.storageBlocked) {
+              result.state = getState();
+              return result;
+            }
+            return { ok: false, persistFailed: true, storageBlocked: true,
+              error: 'الحفظ ما اتثبتش في تخزين المتصفح، فالعملية اتلغت فعلًا وما اتسجلتش — نزّل نسخة احتياطية وفضّي مساحة وحاول تاني',
+              state: getState() };
+          }
+        }
+        if (result && result.state) result.state = getState();
+        return result;
+      };
+      var fail = function (err) {
+        persistDeferDepth -= 1;
+        activeSubmissions.delete(key);
+        /* خطأ غير متوقع بعد تعديلات مؤجلة الكتابة: نرجع بالذاكرة
+         * لما قبل العملية حتى لا تعيش تعديلات غير مكتوبة. */
+        restoreStore(before);
+        throw err;
+      };
+      try {
+        return Promise.resolve(handleInternal(action, data))
+          .then(settle, fail);
+      } catch (err) {
+        return fail(err);
+      }
+    };
+    var promise = submissionQueue.then(execute);
+    submissionQueue = promise.then(function () {}, function () {});
+    activeSubmissions.set(key, { fingerprint: fingerprint, promise: promise });
+    return promise;
   }
 
   window.api = { call: handle };
