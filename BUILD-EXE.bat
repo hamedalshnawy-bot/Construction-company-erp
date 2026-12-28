@@ -3,37 +3,21 @@ chcp 65001 >nul
 setlocal EnableDelayedExpansion
 title Build Construction ERP Setup EXE
 cd /d "%~dp0"
-
-rem --- Restore binary assets (fonts + icon) from their .b64 text copies ---
-rem --- (the GitHub upload path used for this repo accepts text files only) ---
-call :restore_asset "assets\icon.png"
-if errorlevel 1 goto :restore_failed
-call :restore_asset "src\renderer\fonts\LiberationSans-Bold.ttf"
-if errorlevel 1 goto :restore_failed
-call :restore_asset "src\renderer\fonts\LiberationSans-Regular.ttf"
-if errorlevel 1 goto :restore_failed
-call :restore_asset "src\renderer\fonts\NotoKufiArabic-Bold.ttf"
-if errorlevel 1 goto :restore_failed
-call :restore_asset "src\renderer\fonts\NotoKufiArabic-Regular.ttf"
-if errorlevel 1 goto :restore_failed
-call :restore_asset "src\renderer\fonts\NotoNaskhArabic-Bold.ttf"
-if errorlevel 1 goto :restore_failed
-call :restore_asset "src\renderer\fonts\NotoNaskhArabic-Regular.ttf"
-if errorlevel 1 goto :restore_failed
-call :restore_asset "src\renderer\fonts\NotoSansArabic-Bold.ttf"
-if errorlevel 1 goto :restore_failed
-call :restore_asset "src\renderer\fonts\NotoSansArabic-Regular.ttf"
-if errorlevel 1 goto :restore_failed
-echo ============================================
-echo   Construction ERP - Build Setup EXE v26.0.3 (26.0.3)
-echo ============================================
-echo.
 where node >nul 2>nul
 if errorlevel 1 goto :no_node
 where npm >nul 2>nul
 if errorlevel 1 goto :no_node
+rem --- Version comes from package.json only, never typed here by hand
+for /f "delims=" %%V in ('node -p "require('./package.json').version"') do set APP_VERSION=%%V
+if not defined APP_VERSION set APP_VERSION=unknown
+title Build Construction ERP Setup EXE %APP_VERSION%
+echo ============================================
+echo   Construction ERP - Build Setup EXE %APP_VERSION%
+echo ============================================
+echo.
 echo Node found:
 node --version
+echo Building version %APP_VERSION% from package.json
 echo.
 
 rem --- Close any running copy of the program so its EXE is not locked (EBUSY fix)
@@ -41,11 +25,9 @@ echo Closing any running copy of Construction ERP...
 taskkill /IM "Construction ERP.exe" /F >nul 2>nul
 timeout /t 2 /nobreak >nul
 
-rem --- Clean leftovers from the old v3 attempt, if any
-if exist "node_modules\better-sqlite3" (
-  rmdir /s /q "node_modules"
-  del /q "package-lock.json" 2>nul
-)
+rem --- Reproducible install (26.0.6): never remove package-lock.json
+rem --- or node_modules by hand here. With a lock file, npm ci installs
+rem --- exactly the locked versions; without one, npm install resolves.
 
 rem --- Clean old output folders with retries (antivirus may hold files briefly)
 call :clean_folder release
@@ -57,7 +39,13 @@ for /d %%D in ("%LOCALAPPDATA%\electron-builder\Cache\nsis*") do call :clean_fol
 
 echo Step 1 of 2: Installing packages (internet needed this time only)...
 echo No Visual Studio or compilers needed in this version.
-call npm install
+if exist "package-lock.json" (
+  echo package-lock.json found - installing the exact locked versions with npm ci...
+  call npm ci --no-audit --no-fund
+) else (
+  echo No package-lock.json - installing with npm install...
+  call npm install --no-audit --no-fund
+)
 if errorlevel 1 goto :failed
 echo.
 
@@ -82,7 +70,8 @@ goto :build_retry
 :done
 echo.
 echo ============================================
-echo   DONE. Your Setup EXE is in the release folder.
+echo   DONE. Setup %APP_VERSION% is in the release folder:
+echo   Construction ERP Setup %APP_VERSION%.exe
 echo ============================================
 if exist "release" start "" "release"
 pause
@@ -130,27 +119,7 @@ echo.
 echo ============================================
 echo   Something stopped. Nothing is lost.
 echo   Take a photo/screenshot of this window
-echo   and send it to Sanusi to fix it.
+echo   and send it to the program support team or your IT administrator.
 echo ============================================
-pause
-exit /b 1
-
-:restore_asset
-if exist "%~1" exit /b 0
-if not exist "%~1.b64" (
-  echo Missing asset file: %~1.b64
-  exit /b 1
-)
-echo Restoring %~1 ...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[IO.File]::WriteAllBytes('%~1',[Convert]::FromBase64String([IO.File]::ReadAllText('%~1.b64')))"
-if errorlevel 1 certutil -decode "%~1.b64" "%~1" >nul
-if not exist "%~1" exit /b 1
-exit /b 0
-
-:restore_failed
-echo.
-echo Could not restore the font/icon files from their .b64 copies.
-echo Make sure the .b64 files are present next to BUILD-EXE.bat folders,
-echo then run BUILD-EXE.bat again.
 pause
 exit /b 1
